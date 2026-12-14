@@ -110,22 +110,47 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
   }
 
   private var ongoingTask: Task<AppCheckCoreToken, Error>?
+  /// The most recently fetched or loaded token cached in memory.
+  /// Guarded by `lock`.
+  private var inMemoryToken: AppCheckCoreToken?
+  /// Monotonic generation bumped on forced refresh invalidation and when
+  /// caching a newly fetched token, preventing stale operations from
+  /// overwriting newer cache state. Guarded by `lock`.
+  private var cacheGeneration: UInt64 = 0
   private let lock = NSLock()
   private let kTokenExpirationThreshold: TimeInterval = 5 * 60 // 5 minutes
 
   private enum GetTokenAction {
+    /// A valid token was already available in `inMemoryToken`.
+    case cached(AppCheckCoreToken)
     case wait(Task<AppCheckCoreToken, Error>)
     case run(Task<AppCheckCoreToken, Error>)
   }
 
   public func token(forcingRefresh: Bool) async throws -> AppCheckCoreToken {
     let action: GetTokenAction = lock.execute {
-      // If not forcing refresh and there is an ongoing task, return it
-      if !forcingRefresh, let ongoing = ongoingTask {
-        return .wait(ongoing)
+      if forcingRefresh {
+        // Invalidate the in-memory token synchronously so the forced refresh
+        // itself never serves the previous in-memory token (persistent storage
+        // behavior is unchanged, so a concurrent unforced call may still reload
+        // a valid stored token, matching PR #114 and `main`), and advance the
+        // generation so an in-flight operation cannot write a stale token back
+        // into memory.
+        self.inMemoryToken = nil
+        self.cacheGeneration &+= 1
+      } else {
+        // If not forcing refresh and there is an ongoing task, return it.
+        if let ongoing = ongoingTask {
+          return .wait(ongoing)
+        }
+        if let cachedToken = inMemoryToken, isTokenValid(cachedToken) {
+          return .cached(cachedToken)
+        }
       }
 
-      // Create a new task and store it only if not forcing refresh
+      let generation = self.cacheGeneration
+
+      // Create a new task and store it only if not forcing refresh.
       let task = Task { () -> AppCheckCoreToken in
         defer {
           if !forcingRefresh {
@@ -134,7 +159,10 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
             }
           }
         }
-        return try await self.createRetrieveOrRefreshToken(forcingRefresh: forcingRefresh)
+        return try await self.createRetrieveOrRefreshToken(
+          forcingRefresh: forcingRefresh,
+          generation: generation
+        )
       }
 
       if !forcingRefresh {
@@ -145,6 +173,8 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
     }
 
     switch action {
+    case let .cached(token):
+      return token
     case let .wait(ongoingTask):
       return try await ongoingTask.value
     case let .run(newTask):
@@ -152,17 +182,40 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
     }
   }
 
-  private func createRetrieveOrRefreshToken(forcingRefresh: Bool) async throws
+  /// Returns `true` if `token` is not expired/expiring soon and was not
+  /// received in the future.
+  private func isTokenValid(_ token: AppCheckCoreToken) -> Bool {
+    let isTokenExpiredOrExpiresSoon = token.expirationDate
+      .timeIntervalSinceNow < kTokenExpirationThreshold
+    if isTokenExpiredOrExpiresSoon {
+      return false
+    }
+
+    // A token cannot have been received in the future. If it was, the device clock was
+    // ahead when it was fetched and its stored dates can't be trusted.
+    if token.receivedAtDate.timeIntervalSinceNow > 0 {
+      return false
+    }
+
+    return true
+  }
+
+  private func createRetrieveOrRefreshToken(forcingRefresh: Bool,
+                                            generation: UInt64) async throws
     -> AppCheckCoreToken {
     do {
-      let token = try await getCachedValidToken(forcingRefresh: forcingRefresh)
+      let token = try await getCachedValidToken(
+        forcingRefresh: forcingRefresh,
+        generation: generation
+      )
       return token
     } catch {
-      return try await refreshToken()
+      return try await refreshToken(generation: generation)
     }
   }
 
-  private func getCachedValidToken(forcingRefresh: Bool) async throws -> AppCheckCoreToken {
+  private func getCachedValidToken(forcingRefresh: Bool,
+                                   generation: UInt64) async throws -> AppCheckCoreToken {
     if forcingRefresh {
       throw AppCheckCoreErrorUtil.cachedTokenNotFound()
     }
@@ -171,25 +224,48 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
       throw AppCheckCoreErrorUtil.cachedTokenNotFound()
     }
 
-    let isTokenExpiredOrExpiresSoon = token.expirationDate
-      .timeIntervalSinceNow < kTokenExpirationThreshold
-    if isTokenExpiredOrExpiresSoon {
+    guard isTokenValid(token) else {
       throw AppCheckCoreErrorUtil.cachedTokenExpired()
     }
 
-    // A token cannot have been received in the future. If it was, the device clock was
-    // ahead when it was fetched and its stored dates can't be trusted.
-    if token.receivedAtDate.timeIntervalSinceNow > 0 {
-      throw AppCheckCoreErrorUtil.cachedTokenExpired()
+    lock.execute {
+      if cacheGeneration == generation {
+        inMemoryToken = token
+      }
     }
 
     return token
   }
 
-  private func refreshToken() async throws -> AppCheckCoreToken {
+  private func refreshToken(generation: UInt64) async throws -> AppCheckCoreToken {
     let token = try await appCheckProvider.getToken()
 
-    _ = try await storage.setToken(token)
+    let isCurrentGeneration: Bool = lock.execute {
+      guard cacheGeneration == generation else {
+        return false
+      }
+      // Advance the generation on provider writes so a concurrent unforced
+      // storage read that captured `generation` during a forced refresh cannot
+      // overwrite this freshly fetched token with an older stored token.
+      cacheGeneration &+= 1
+      inMemoryToken = token
+      return true
+    }
+
+    guard isCurrentGeneration else {
+      return token
+    }
+
+    do {
+      _ = try await storage.setToken(token)
+    } catch {
+      let logMessage = "Failed to cache App Check token: \(error)"
+      AppCheckCoreLogger.log(
+        code: .tokenStorageFailed,
+        logLevel: .warning,
+        message: logMessage
+      )
+    }
 
     let refreshResult = AppCheckCoreTokenRefreshResult(status: .success,
                                                        expirationDate: token.expirationDate,

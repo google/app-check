@@ -282,6 +282,7 @@ final class AppCheckAPITests {
     case .unknown: break
     case .providerIsMissing: break
     case .stagingModeEnabled: break
+    case .tokenStorageFailed: break
     case .unexpectedHTTPCode: break
     case .invalidRequestHook: break
     case .localDebugToken: break

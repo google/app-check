@@ -79,6 +79,8 @@ public enum AppCheckCoreMessageCode: Int {
   // App Check
   case providerIsMissing = 2002
   case stagingModeEnabled = 2003
+  /// Failed to cache the App Check token in persistent storage.
+  case tokenStorageFailed = 2004
   case unexpectedHTTPCode = 3001
   case invalidRequestHook = 3002
 
