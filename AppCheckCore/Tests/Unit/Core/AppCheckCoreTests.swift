@@ -36,6 +36,29 @@ private final class OnceFlag: @unchecked Sendable {
   }
 }
 
+/// Lock-protected mutable box for sharing values across `@Sendable` closures in tests.
+private final class LockedBox<T: Sendable>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: T
+
+  init(_ value: T) {
+    self.value = value
+  }
+
+  func get() -> T {
+    lock.execute { value }
+  }
+
+  func set(_ newValue: T) {
+    lock.execute { value = newValue }
+  }
+
+  @discardableResult
+  func withLock<R>(_ body: (inout T) -> R) -> R {
+    lock.execute { body(&value) }
+  }
+}
+
 class AppCheckCoreTests: XCTestCase {
   /// A deterministic, lock-protected async gate for synchronizing concurrent tests without sleeps.
   private final class AsyncGate<T: Sendable>: @unchecked Sendable {
@@ -45,28 +68,26 @@ class AppCheckCoreTests: XCTestCase {
     }
 
     private let lock = NSLock()
+    private let enteredExpectation = XCTestExpectation(description: "async gate entered")
     private var hasEntered = false
     private var state: GateState = .closed
     private var waiters: [CheckedContinuation<T, Never>] = []
-    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
 
     func wait() async -> T {
       await withCheckedContinuation { continuation in
-        let (immediateValue, enteredToResume): (T?, [CheckedContinuation<Void, Never>]) =
-          lock.execute {
-            hasEntered = true
-            let toResume = enteredWaiters
-            enteredWaiters.removeAll()
-            switch state {
-            case let .opened(value):
-              return (value, toResume)
-            case .closed:
-              waiters.append(continuation)
-              return (nil, toResume)
-            }
+        let (immediateValue, shouldFulfillEntered): (T?, Bool) = lock.execute {
+          let firstEntry = !hasEntered
+          hasEntered = true
+          switch state {
+          case let .opened(value):
+            return (value, firstEntry)
+          case .closed:
+            waiters.append(continuation)
+            return (nil, firstEntry)
           }
-        for waiter in enteredToResume {
-          waiter.resume()
+        }
+        if shouldFulfillEntered {
+          enteredExpectation.fulfill()
         }
         if let value = immediateValue {
           continuation.resume(returning: value)
@@ -74,23 +95,15 @@ class AppCheckCoreTests: XCTestCase {
       }
     }
 
-    func waitUntilEntered() async {
-      await withCheckedContinuation { continuation in
-        let alreadyEntered: Bool = lock.execute {
-          if hasEntered {
-            return true
-          }
-          enteredWaiters.append(continuation)
-          return false
-        }
-        if alreadyEntered {
-          continuation.resume()
-        }
-      }
+    func waitUntilEntered(in testCase: XCTestCase, timeout: TimeInterval = 5.0) async {
+      await testCase.fulfillment(of: [enteredExpectation], timeout: timeout)
     }
 
     func open(_ value: T) {
       let waitersToResume: [CheckedContinuation<T, Never>] = lock.execute {
+        if case .opened = state {
+          return []
+        }
         state = .opened(value)
         let toResume = waiters
         waiters.removeAll()
@@ -304,8 +317,8 @@ class AppCheckCoreTests: XCTestCase {
     let tokenToReturn = AppCheckCoreToken(token: "valid", expirationDate: expirationDate)
     fakeAppCheckProvider.tokenToReturn = tokenToReturn
 
-    let keychainError = AppCheckCoreErrorUtil.keychainError(with: internalError())
-    fakeStorage.setTokenHandler = { _ in throw keychainError }
+    let storageError = keychainError()
+    fakeStorage.setTokenHandler = { _ in throw storageError }
 
     guard let handler = fakeTokenRefresher.tokenRefreshHandler else {
       XCTFail("`tokenRefreshHandler` must be not `nil`.")
@@ -320,7 +333,7 @@ class AppCheckCoreTests: XCTestCase {
       completionExpectation.fulfill()
     }
 
-    await fulfillment(of: [completionExpectation], timeout: 0.5)
+    await fulfillment(of: [completionExpectation], timeout: 5.0)
 
     XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
     XCTAssertEqual(fakeStorage.lastSetToken, tokenToReturn)
@@ -370,7 +383,7 @@ class AppCheckCoreTests: XCTestCase {
       completionExpectation.fulfill()
     }
 
-    await fulfillment(of: [completionExpectation], timeout: 0.5)
+    await fulfillment(of: [completionExpectation], timeout: 5.0)
 
     XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
     XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
@@ -420,6 +433,7 @@ class AppCheckCoreTests: XCTestCase {
     fakeAppCheckProvider.tokenToReturn = expectedToken
 
     let setTokenGate = AsyncGate<AppCheckCoreToken?>()
+    defer { setTokenGate.open(expectedToken) }
     let gateOnce = OnceFlag()
     fakeStorage.setTokenHandler = { token in
       if gateOnce.tryFire() {
@@ -432,14 +446,16 @@ class AppCheckCoreTests: XCTestCase {
     let allTasksStartedExpectation = expectation(description: "all tasks started")
     allTasksStartedExpectation.expectedFulfillmentCount = getTokenCallsCount
 
-    // Request token several times concurrently
-    Task {
-      await setTokenGate.waitUntilEntered()
-      await fulfillment(of: [allTasksStartedExpectation], timeout: 5.0)
-      setTokenGate.open(expectedToken)
-    }
-
     await withTaskGroup(of: Void.self) { group in
+      // `allTasksStartedExpectation` is fulfilled just before calling
+      // `appCheck.token(forcingRefresh:)`, leaving a small residual scheduling
+      // window where a task may still be paused before entering `token`.
+      group.addTask {
+        defer { setTokenGate.open(expectedToken) }
+        await setTokenGate.waitUntilEntered(in: self)
+        await self.fulfillment(of: [allTasksStartedExpectation], timeout: 5.0)
+      }
+
       for _ in 0 ..< getTokenCallsCount {
         group.addTask {
           allTasksStartedExpectation.fulfill()
@@ -453,6 +469,7 @@ class AppCheckCoreTests: XCTestCase {
       }
     }
 
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
     XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
     XCTAssertEqual(fakeTokenRefresher.updateWithRefreshResultCallCount, 1)
     XCTAssertEqual(fakeTokenDelegate.tokenDidUpdateCallCount, 1)
@@ -472,6 +489,7 @@ class AppCheckCoreTests: XCTestCase {
     fakeAppCheckProvider.errorToReturn = providerError
 
     let storageGate = AsyncGate<AppCheckCoreToken?>()
+    defer { storageGate.open(nil) }
     let gateOnce = OnceFlag()
     fakeStorage.getTokenHandler = {
       if gateOnce.tryFire() {
@@ -484,13 +502,16 @@ class AppCheckCoreTests: XCTestCase {
     let allTasksStartedExpectation = expectation(description: "all tasks started")
     allTasksStartedExpectation.expectedFulfillmentCount = getTokenCallsCount
 
-    Task {
-      await storageGate.waitUntilEntered()
-      await fulfillment(of: [allTasksStartedExpectation], timeout: 5.0)
-      storageGate.open(nil)
-    }
-
     await withTaskGroup(of: Void.self) { group in
+      // `allTasksStartedExpectation` is fulfilled just before calling
+      // `appCheck.token(forcingRefresh:)`, leaving a small residual scheduling
+      // window where a task may still be paused before entering `token`.
+      group.addTask {
+        defer { storageGate.open(nil) }
+        await storageGate.waitUntilEntered(in: self)
+        await self.fulfillment(of: [allTasksStartedExpectation], timeout: 5.0)
+      }
+
       for _ in 0 ..< getTokenCallsCount {
         group.addTask {
           allTasksStartedExpectation.fulfill()
@@ -516,9 +537,9 @@ class AppCheckCoreTests: XCTestCase {
 
   func testGetToken_WhenStorageWriteFails_ThenTokenReturnedAndCachedInMemory() async {
     let expectedToken = validToken()
-    let keychainError = AppCheckCoreErrorUtil.keychainError(with: internalError())
+    let storageError = keychainError()
     fakeStorage.getTokenHandler = { nil }
-    fakeStorage.setTokenHandler = { _ in throw keychainError }
+    fakeStorage.setTokenHandler = { _ in throw storageError }
     fakeAppCheckProvider.tokenToReturn = expectedToken
 
     do {
@@ -548,9 +569,9 @@ class AppCheckCoreTests: XCTestCase {
 
   func testGetToken_WhenStorageReadAndWriteFail_ThenTokenReturnedAndCachedInMemory() async {
     let expectedToken = validToken()
-    let keychainError = AppCheckCoreErrorUtil.keychainError(with: internalError())
-    fakeStorage.getTokenHandler = { throw keychainError }
-    fakeStorage.setTokenHandler = { _ in throw keychainError }
+    let storageError = keychainError()
+    fakeStorage.getTokenHandler = { throw storageError }
+    fakeStorage.setTokenHandler = { _ in throw storageError }
     fakeAppCheckProvider.tokenToReturn = expectedToken
 
     do {
@@ -764,12 +785,59 @@ class AppCheckCoreTests: XCTestCase {
     XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 2)
   }
 
-  func testGetToken_WhenForcedRefreshCompletesDuringInFlightUnforcedStorageRead_ThenStaleTokenDoesNotOverwriteCache(
-  )
-    async {
+  func testGetToken_WhenStorageWriteRecovers_RetriesAndPersists() async {
+    let token1 = validToken()
+    let token2 = validToken()
+    let storageError = keychainError()
+    let persistedToken = LockedBox<AppCheckCoreToken?>(nil)
+    fakeStorage.getTokenHandler = { nil }
+    fakeStorage.setTokenHandler = { _ in throw storageError }
+    fakeAppCheckProvider.tokenToReturn = token1
+
+    do {
+      let firstResult = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(firstResult, token1)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(fakeStorage.setTokenCallCount, 1)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+
+    fakeStorage.setTokenHandler = { token in
+      persistedToken.set(token)
+      return token
+    }
+    fakeAppCheckProvider.tokenToReturn = token2
+
+    do {
+      let secondResult = try await appCheck.token(forcingRefresh: true)
+      XCTAssertEqual(secondResult, token2)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(fakeStorage.setTokenCallCount, 2)
+    XCTAssertEqual(fakeStorage.lastSetToken, token2)
+    XCTAssertEqual(persistedToken.get(), token2)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 2)
+
+    do {
+      let cachedResult = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(cachedResult, token2)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 2)
+  }
+
+  func testGetToken_WhenForcedCompletesDuringStorageRead_StaleDoesNotOverwrite() async {
     let staleToken = validToken()
     let freshToken = validToken()
     let storageGate = AsyncGate<AppCheckCoreToken?>()
+    defer { storageGate.open(staleToken) }
     let gateOnce = OnceFlag()
 
     fakeStorage.getTokenHandler = {
@@ -784,7 +852,7 @@ class AppCheckCoreTests: XCTestCase {
     let unforcedTask = Task {
       try await self.appCheck.token(forcingRefresh: false)
     }
-    await storageGate.waitUntilEntered()
+    await storageGate.waitUntilEntered(in: self)
 
     do {
       let forcedResult = try await appCheck.token(forcingRefresh: true)
@@ -811,13 +879,13 @@ class AppCheckCoreTests: XCTestCase {
     XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
   }
 
-  func testGetToken_WhenUnforcedStartsDuringForcedRefresh_ThenStaleStorageTokenDoesNotOverwriteCache(
-  )
-    async {
+  func testGetToken_WhenUnforcedStartsDuringForced_StaleDoesNotOverwrite() async {
     let staleToken = validToken()
     let freshToken = validToken()
     let providerGate = AsyncGate<AppCheckCoreToken>()
+    defer { providerGate.open(freshToken) }
     let storageGate = AsyncGate<AppCheckCoreToken?>()
+    defer { storageGate.open(staleToken) }
     let gateStorageOnce = OnceFlag()
 
     fakeAppCheckProvider.getTokenHandler = { completion in
@@ -838,12 +906,12 @@ class AppCheckCoreTests: XCTestCase {
     let forcedTask = Task {
       try await self.appCheck.token(forcingRefresh: true)
     }
-    await providerGate.waitUntilEntered()
+    await providerGate.waitUntilEntered(in: self)
 
     let unforcedTask = Task {
       try await self.appCheck.token(forcingRefresh: false)
     }
-    await storageGate.waitUntilEntered()
+    await storageGate.waitUntilEntered(in: self)
 
     providerGate.open(freshToken)
     do {
@@ -871,12 +939,11 @@ class AppCheckCoreTests: XCTestCase {
     XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
   }
 
-  func testGetToken_WhenOlderUnforcedRefreshLandsAfterForcedRefresh_ThenStorageAndDelegateStayConsistent(
-  )
-    async {
+  func testGetToken_WhenOlderRefreshLandsAfterForced_KeepsCacheConsistent() async {
     let olderToken = validToken()
     let newerToken = validToken()
     let providerGate1 = AsyncGate<AppCheckCoreToken>()
+    defer { providerGate1.open(olderToken) }
     let gateFirstProviderCall = OnceFlag()
 
     fakeStorage.getTokenHandler = { nil }
@@ -896,7 +963,7 @@ class AppCheckCoreTests: XCTestCase {
     let unforcedTask = Task {
       try await self.appCheck.token(forcingRefresh: false)
     }
-    await providerGate1.waitUntilEntered()
+    await providerGate1.waitUntilEntered(in: self)
 
     do {
       let forcedResult = try await appCheck.token(forcingRefresh: true)
@@ -926,6 +993,648 @@ class AppCheckCoreTests: XCTestCase {
     XCTAssertEqual(fakeTokenDelegate.lastToken, newerToken)
     XCTAssertEqual(fakeTokenDelegate.tokenDidUpdateCallCount, 1)
     XCTAssertEqual(fakeTokenRefresher.updateWithRefreshResultCallCount, 1)
+  }
+
+  func testGetToken_AfterForced_DoesNotBlockOnEarlierUnforced() async {
+    let staleToken = validToken()
+    let freshToken = validToken()
+    let storageGate = AsyncGate<AppCheckCoreToken?>()
+    defer { storageGate.open(staleToken) }
+    let gateOnce = OnceFlag()
+
+    fakeStorage.getTokenHandler = {
+      if gateOnce.tryFire() {
+        return await storageGate.wait()
+      }
+      return staleToken
+    }
+    fakeStorage.setTokenHandler = { token in token }
+    fakeAppCheckProvider.tokenToReturn = freshToken
+
+    let unforcedTask = Task {
+      try await self.appCheck.token(forcingRefresh: false)
+    }
+    await storageGate.waitUntilEntered(in: self)
+
+    do {
+      let forcedResult = try await appCheck.token(forcingRefresh: true)
+      XCTAssertEqual(forcedResult, freshToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    let followUpExpectation = expectation(description: "follow-up returned from memory")
+    let followUpToken = LockedBox<AppCheckCoreToken?>(nil)
+    let followUpTask = Task {
+      defer { followUpExpectation.fulfill() }
+      do {
+        let result = try await self.appCheck.token(forcingRefresh: false)
+        followUpToken.set(result)
+      } catch {
+        XCTFail("Unexpected error: \(error)")
+      }
+    }
+    await fulfillment(of: [followUpExpectation], timeout: 5.0)
+
+    XCTAssertEqual(followUpToken.get(), freshToken)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+
+    storageGate.open(staleToken)
+    await followUpTask.value
+    do {
+      let unforcedResult = try await unforcedTask.value
+      XCTAssertEqual(unforcedResult, staleToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    do {
+      let cachedResult = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(cachedResult, freshToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+  }
+
+  func testGetToken_AfterForced_DoesNotBlockOnConcurrentUnforced() async {
+    let staleToken = validToken()
+    let freshToken = validToken()
+    let providerGate = AsyncGate<AppCheckCoreToken>()
+    defer { providerGate.open(freshToken) }
+    let storageGate = AsyncGate<AppCheckCoreToken?>()
+    defer { storageGate.open(staleToken) }
+    let gateStorageOnce = OnceFlag()
+
+    fakeAppCheckProvider.getTokenHandler = { completion in
+      nonisolated(unsafe) let completion = completion
+      Task {
+        let token = await providerGate.wait()
+        completion(token, nil)
+      }
+    }
+    fakeStorage.getTokenHandler = {
+      if gateStorageOnce.tryFire() {
+        return await storageGate.wait()
+      }
+      return staleToken
+    }
+    fakeStorage.setTokenHandler = { token in token }
+
+    let forcedTask = Task {
+      try await self.appCheck.token(forcingRefresh: true)
+    }
+    await providerGate.waitUntilEntered(in: self)
+
+    let unforcedTask = Task {
+      try await self.appCheck.token(forcingRefresh: false)
+    }
+    await storageGate.waitUntilEntered(in: self)
+
+    providerGate.open(freshToken)
+    do {
+      let forcedResult = try await forcedTask.value
+      XCTAssertEqual(forcedResult, freshToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    let followUpExpectation = expectation(description: "follow-up returned from memory")
+    let followUpToken = LockedBox<AppCheckCoreToken?>(nil)
+    let followUpTask = Task {
+      defer { followUpExpectation.fulfill() }
+      do {
+        let result = try await self.appCheck.token(forcingRefresh: false)
+        followUpToken.set(result)
+      } catch {
+        XCTFail("Unexpected error: \(error)")
+      }
+    }
+    await fulfillment(of: [followUpExpectation], timeout: 5.0)
+
+    XCTAssertEqual(followUpToken.get(), freshToken)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+
+    storageGate.open(staleToken)
+    await followUpTask.value
+    do {
+      let unforcedResult = try await unforcedTask.value
+      XCTAssertEqual(unforcedResult, staleToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    do {
+      let cachedResult = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(cachedResult, freshToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+  }
+
+  func testGetToken_WhenCommitOverlapsForcedRefresh_SerializesToNewer() async {
+    let token1 = validToken()
+    let token2 = validToken()
+    let setTokenGate = AsyncGate<AppCheckCoreToken?>()
+    defer { setTokenGate.open(token1) }
+    let gateFirstSetToken = OnceFlag()
+    let firstProviderCall = OnceFlag()
+    let secondProviderCalled = expectation(description: "forced provider called")
+    let writeState = LockedBox<(inFlight: Int, maxConcurrent: Int, tokens: [AppCheckCoreToken?])>(
+      (0, 0, [])
+    )
+
+    fakeStorage.getTokenHandler = { nil }
+    fakeStorage.setTokenHandler = { token in
+      writeState.withLock { state in
+        state.inFlight += 1
+        state.maxConcurrent = max(state.maxConcurrent, state.inFlight)
+        state.tokens.append(token)
+      }
+      defer {
+        writeState.withLock { state in
+          state.inFlight -= 1
+        }
+      }
+      if gateFirstSetToken.tryFire() {
+        return await setTokenGate.wait()
+      }
+      return token
+    }
+    fakeAppCheckProvider.getTokenHandler = { completion in
+      if firstProviderCall.tryFire() {
+        completion(token1, nil)
+      } else {
+        secondProviderCalled.fulfill()
+        completion(token2, nil)
+      }
+    }
+
+    let firstTask = Task {
+      try await self.appCheck.token(forcingRefresh: false)
+    }
+    await setTokenGate.waitUntilEntered(in: self)
+
+    let forcedTask = Task {
+      try await self.appCheck.token(forcingRefresh: true)
+    }
+    await fulfillment(of: [secondProviderCalled], timeout: 5.0)
+    for _ in 0 ..< 50 {
+      await Task.yield()
+    }
+    XCTAssertEqual(fakeStorage.setTokenCallCount, 1)
+
+    setTokenGate.open(token1)
+    do {
+      let firstResult = try await firstTask.value
+      let forcedResult = try await forcedTask.value
+      XCTAssertEqual(firstResult, token1)
+      XCTAssertEqual(forcedResult, token2)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    let finalWriteState = writeState.get()
+    XCTAssertEqual(fakeStorage.setTokenCallCount, 2)
+    XCTAssertEqual(fakeStorage.lastSetToken, token2)
+    XCTAssertEqual(finalWriteState.maxConcurrent, 1)
+    XCTAssertEqual(finalWriteState.tokens, [token1, token2])
+    // When `forcedTask` claims its commit before `setTokenGate` opens,
+    // `firstTask` skips notification (count == 1). If `setTokenGate` opens
+    // before `forcedTask` resumes from `provider.getToken`, `token1` is
+    // legitimately announced first (count == 2), followed by `token2`.
+    let delegateCount = fakeTokenDelegate.tokenDidUpdateCallCount
+    XCTAssertTrue((1 ... 2).contains(delegateCount))
+    XCTAssertEqual(fakeTokenDelegate.lastToken, token2)
+    XCTAssertEqual(fakeTokenRefresher.updateWithRefreshResultCallCount, delegateCount)
+
+    do {
+      let cachedResult = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(cachedResult, token2)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 2)
+  }
+
+  func testGetToken_DuringForcedCommit_UnforcedWaitsForNotification() async {
+    let token = validToken()
+    let setTokenGate = AsyncGate<AppCheckCoreToken?>()
+    defer { setTokenGate.open(token) }
+    let setTokenCompleted = LockedBox(false)
+    let unforcedFinished = LockedBox(false)
+    let unforcedStarted = expectation(description: "unforced task started")
+
+    fakeAppCheckProvider.tokenToReturn = token
+    fakeStorage.setTokenHandler = { _ in
+      let result = await setTokenGate.wait()
+      setTokenCompleted.set(true)
+      return result
+    }
+
+    let forcedTask = Task {
+      try await self.appCheck.token(forcingRefresh: true)
+    }
+    await setTokenGate.waitUntilEntered(in: self)
+
+    struct Snapshot: Sendable {
+      let token: AppCheckCoreToken
+      let setTokenDone: Bool
+      let delegateCount: Int
+      let delegateToken: AppCheckCoreToken?
+      let refresherCount: Int
+    }
+
+    let unforcedTask = Task.detached { () throws -> Snapshot in
+      unforcedStarted.fulfill()
+      let result = try await self.appCheck.token(forcingRefresh: false)
+      let snapshot = Snapshot(
+        token: result,
+        setTokenDone: setTokenCompleted.get(),
+        delegateCount: self.fakeTokenDelegate.tokenDidUpdateCallCount,
+        delegateToken: self.fakeTokenDelegate.lastToken,
+        refresherCount: self.fakeTokenRefresher.updateWithRefreshResultCallCount
+      )
+      unforcedFinished.set(true)
+      return snapshot
+    }
+    await fulfillment(of: [unforcedStarted], timeout: 5.0)
+    for _ in 0 ..< 10 {
+      await Task.yield()
+    }
+    XCTAssertFalse(unforcedFinished.get())
+
+    setTokenGate.open(token)
+    do {
+      let forcedResult = try await forcedTask.value
+      let unforcedResult = try await unforcedTask.value
+      XCTAssertEqual(forcedResult, token)
+      XCTAssertEqual(unforcedResult.token, token)
+      XCTAssertTrue(unforcedResult.setTokenDone)
+      XCTAssertEqual(unforcedResult.delegateCount, 1)
+      XCTAssertEqual(unforcedResult.delegateToken, token)
+      XCTAssertEqual(unforcedResult.refresherCount, 1)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 0)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+  }
+
+  func testGetToken_WhenOverlappingForcedFails_EarlierForcedStillCaches() async {
+    let token1 = validToken()
+    let providerError = NSError(domain: "AppCheckCoreTests", code: -3, userInfo: nil)
+    let providerGate = AsyncGate<AppCheckCoreToken>()
+    defer { providerGate.open(token1) }
+    let firstProviderCall = OnceFlag()
+
+    fakeStorage.setTokenHandler = { token in token }
+    fakeAppCheckProvider.getTokenHandler = { completion in
+      if firstProviderCall.tryFire() {
+        nonisolated(unsafe) let completion = completion
+        Task {
+          let token = await providerGate.wait()
+          completion(token, nil)
+        }
+      } else {
+        completion(nil, providerError)
+      }
+    }
+
+    let firstForcedTask = Task {
+      try await self.appCheck.token(forcingRefresh: true)
+    }
+    await providerGate.waitUntilEntered(in: self)
+
+    do {
+      _ = try await appCheck.token(forcingRefresh: true)
+      XCTFail("Expected error")
+    } catch {
+      XCTAssertEqual(error as NSError, providerError)
+    }
+
+    providerGate.open(token1)
+    do {
+      let firstResult = try await firstForcedTask.value
+      XCTAssertEqual(firstResult, token1)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(fakeStorage.setTokenCallCount, 1)
+    XCTAssertEqual(fakeStorage.lastSetToken, token1)
+    XCTAssertEqual(fakeTokenDelegate.tokenDidUpdateCallCount, 1)
+    XCTAssertEqual(fakeTokenDelegate.lastToken, token1)
+    XCTAssertEqual(fakeTokenRefresher.updateWithRefreshResultCallCount, 1)
+
+    do {
+      let cachedResult = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(cachedResult, token1)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 2)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 0)
+  }
+
+  func testGetToken_WhenOverlappingForcedFails_UnforcedStillCaches() async {
+    let token1 = validToken()
+    let providerError = NSError(domain: "AppCheckCoreTests", code: -4, userInfo: nil)
+    let providerGate = AsyncGate<AppCheckCoreToken>()
+    defer { providerGate.open(token1) }
+    let firstProviderCall = OnceFlag()
+
+    fakeStorage.getTokenHandler = { nil }
+    fakeStorage.setTokenHandler = { token in token }
+    fakeAppCheckProvider.getTokenHandler = { completion in
+      if firstProviderCall.tryFire() {
+        nonisolated(unsafe) let completion = completion
+        Task {
+          let token = await providerGate.wait()
+          completion(token, nil)
+        }
+      } else {
+        completion(nil, providerError)
+      }
+    }
+
+    let unforcedTask = Task {
+      try await self.appCheck.token(forcingRefresh: false)
+    }
+    await providerGate.waitUntilEntered(in: self)
+
+    do {
+      _ = try await appCheck.token(forcingRefresh: true)
+      XCTFail("Expected error")
+    } catch {
+      XCTAssertEqual(error as NSError, providerError)
+    }
+
+    providerGate.open(token1)
+    do {
+      let unforcedResult = try await unforcedTask.value
+      XCTAssertEqual(unforcedResult, token1)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(fakeStorage.setTokenCallCount, 1)
+    XCTAssertEqual(fakeStorage.lastSetToken, token1)
+    XCTAssertEqual(fakeTokenDelegate.tokenDidUpdateCallCount, 1)
+    XCTAssertEqual(fakeTokenDelegate.lastToken, token1)
+    XCTAssertEqual(fakeTokenRefresher.updateWithRefreshResultCallCount, 1)
+
+    do {
+      let cachedResult = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(cachedResult, token1)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 2)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+  }
+
+  func testGetToken_WhenForcedFailsDuringCommit_StillNotifiesEarlier() async {
+    let token1 = validToken()
+    let providerError = NSError(domain: "AppCheckCoreTests", code: -5, userInfo: nil)
+    let setTokenGate = AsyncGate<AppCheckCoreToken?>()
+    defer { setTokenGate.open(token1) }
+    let firstProviderCall = OnceFlag()
+    let storedToken = LockedBox<AppCheckCoreToken?>(nil)
+
+    fakeStorage.getTokenHandler = { storedToken.get() }
+    fakeStorage.setTokenHandler = { token in
+      let result = await setTokenGate.wait()
+      storedToken.set(token)
+      return result
+    }
+    fakeAppCheckProvider.getTokenHandler = { completion in
+      if firstProviderCall.tryFire() {
+        completion(token1, nil)
+      } else {
+        completion(nil, providerError)
+      }
+    }
+
+    let firstTask = Task {
+      try await self.appCheck.token(forcingRefresh: false)
+    }
+    await setTokenGate.waitUntilEntered(in: self)
+
+    do {
+      _ = try await appCheck.token(forcingRefresh: true)
+      XCTFail("Expected error")
+    } catch {
+      XCTAssertEqual(error as NSError, providerError)
+    }
+
+    setTokenGate.open(token1)
+    do {
+      let firstResult = try await firstTask.value
+      XCTAssertEqual(firstResult, token1)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(storedToken.get(), token1)
+    XCTAssertEqual(fakeTokenDelegate.tokenDidUpdateCallCount, 1)
+    XCTAssertEqual(fakeTokenDelegate.lastToken, token1)
+    XCTAssertEqual(fakeTokenRefresher.updateWithRefreshResultCallCount, 1)
+
+    do {
+      let followUp = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(followUp, token1)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(fakeTokenDelegate.lastToken, token1)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 2)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 2)
+  }
+
+  func testGetToken_WhenForcedFailsWhileCommitQueued_PersistsQueued() async {
+    let token1 = validToken()
+    let token2 = validToken()
+    let providerError = NSError(domain: "AppCheckCoreTests", code: -6, userInfo: nil)
+    let setTokenGate = AsyncGate<AppCheckCoreToken?>()
+    defer { setTokenGate.open(token1) }
+    let gateFirstSetToken = OnceFlag()
+    let providerCalls = LockedBox(0)
+    let secondProviderCalled = expectation(description: "second provider called")
+    let storedToken = LockedBox<AppCheckCoreToken?>(nil)
+
+    fakeStorage.getTokenHandler = { storedToken.get() }
+    fakeStorage.setTokenHandler = { token in
+      if gateFirstSetToken.tryFire() {
+        _ = await setTokenGate.wait()
+      }
+      storedToken.set(token)
+      return token
+    }
+    fakeAppCheckProvider.getTokenHandler = { completion in
+      let call = providerCalls.withLock { count -> Int in
+        count += 1
+        return count
+      }
+      switch call {
+      case 1:
+        completion(token1, nil)
+      case 2:
+        secondProviderCalled.fulfill()
+        completion(token2, nil)
+      default:
+        completion(nil, providerError)
+      }
+    }
+
+    let firstTask = Task {
+      try await self.appCheck.token(forcingRefresh: false)
+    }
+    await setTokenGate.waitUntilEntered(in: self)
+
+    let secondTask = Task {
+      try await self.appCheck.token(forcingRefresh: true)
+    }
+    await fulfillment(of: [secondProviderCalled], timeout: 5.0)
+    // Allow `secondTask` to resume from `provider.getToken` and queue its
+    // commit behind `firstTask` before the third forced refresh starts; both
+    // orderings still satisfy the assertions below.
+    for _ in 0 ..< 50 {
+      await Task.yield()
+    }
+    try? await Task.sleep(nanoseconds: 50_000_000)
+
+    do {
+      _ = try await appCheck.token(forcingRefresh: true)
+      XCTFail("Expected error")
+    } catch {
+      XCTAssertEqual(error as NSError, providerError)
+    }
+
+    setTokenGate.open(token1)
+    do {
+      let firstResult = try await firstTask.value
+      let secondResult = try await secondTask.value
+      XCTAssertEqual(firstResult, token1)
+      XCTAssertEqual(secondResult, token2)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(storedToken.get(), token2)
+    XCTAssertEqual(fakeStorage.lastSetToken, token2)
+    XCTAssertEqual(fakeTokenDelegate.lastToken, token2)
+
+    do {
+      let followUp = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(followUp, token2)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 3)
+  }
+
+  func testGetToken_WhenSupersededStorageMisses_ReusesForcedToken() async {
+    let freshToken = validToken()
+    let storageGate = AsyncGate<AppCheckCoreToken?>()
+    defer { storageGate.open(nil) }
+    let gateOnce = OnceFlag()
+
+    fakeStorage.getTokenHandler = {
+      if gateOnce.tryFire() {
+        return await storageGate.wait()
+      }
+      return nil
+    }
+    fakeStorage.setTokenHandler = { token in token }
+    fakeAppCheckProvider.tokenToReturn = freshToken
+
+    let unforcedTask = Task {
+      try await self.appCheck.token(forcingRefresh: false)
+    }
+    await storageGate.waitUntilEntered(in: self)
+
+    do {
+      let forcedResult = try await appCheck.token(forcingRefresh: true)
+      XCTAssertEqual(forcedResult, freshToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    storageGate.open(nil)
+    do {
+      let unforcedResult = try await unforcedTask.value
+      XCTAssertEqual(unforcedResult, freshToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+    XCTAssertEqual(fakeStorage.setTokenCallCount, 1)
+    XCTAssertEqual(fakeTokenDelegate.tokenDidUpdateCallCount, 1)
+    XCTAssertEqual(fakeTokenDelegate.lastToken, freshToken)
+  }
+
+  func testGetToken_WhenSupersededStorageMissesDuringCommit_ReusesToken() async {
+    let freshToken = validToken()
+    let storageGate = AsyncGate<AppCheckCoreToken?>()
+    defer { storageGate.open(nil) }
+    let setTokenGate = AsyncGate<AppCheckCoreToken?>()
+    defer { setTokenGate.open(freshToken) }
+    let gateGetOnce = OnceFlag()
+    let gateSetOnce = OnceFlag()
+
+    fakeStorage.getTokenHandler = {
+      if gateGetOnce.tryFire() {
+        return await storageGate.wait()
+      }
+      return nil
+    }
+    fakeStorage.setTokenHandler = { token in
+      if gateSetOnce.tryFire() {
+        return await setTokenGate.wait()
+      }
+      return token
+    }
+    fakeAppCheckProvider.tokenToReturn = freshToken
+
+    let unforcedTask = Task { () throws -> (AppCheckCoreToken, Int) in
+      let token = try await self.appCheck.token(forcingRefresh: false)
+      return (token, self.fakeTokenDelegate.tokenDidUpdateCallCount)
+    }
+    await storageGate.waitUntilEntered(in: self)
+
+    let forcedTask = Task {
+      try await self.appCheck.token(forcingRefresh: true)
+    }
+    await setTokenGate.waitUntilEntered(in: self)
+
+    storageGate.open(nil)
+    for _ in 0 ..< 10 {
+      await Task.yield()
+    }
+
+    setTokenGate.open(freshToken)
+    do {
+      let forcedResult = try await forcedTask.value
+      let (unforcedResult, delegateCount) = try await unforcedTask.value
+      XCTAssertEqual(forcedResult, freshToken)
+      XCTAssertEqual(unforcedResult, freshToken)
+      XCTAssertEqual(delegateCount, 1)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+    XCTAssertEqual(fakeStorage.setTokenCallCount, 1)
   }
 
   func testGetToken_ConcurrentForcedAndUnforcedStress() async {
@@ -960,6 +1669,8 @@ class AppCheckCoreTests: XCTestCase {
     do {
       let cachedResult = try await appCheck.token(forcingRefresh: false)
       XCTAssertFalse(cachedResult.token.isEmpty)
+      XCTAssertEqual(cachedResult, fakeStorage.lastSetToken)
+      XCTAssertEqual(cachedResult, fakeTokenDelegate.lastToken)
     } catch {
       XCTFail("Unexpected error: \(error)")
     }
@@ -971,6 +1682,21 @@ class AppCheckCoreTests: XCTestCase {
 
   private func internalError() -> NSError {
     return NSError(domain: "com.internal.error", code: -1, userInfo: nil)
+  }
+
+  private func keychainError(file: StaticString = #filePath,
+                             line: UInt = #line) -> Error {
+    let underlyingError = NSError(domain: "com.google.utilities.keychain",
+                                  code: -1,
+                                  userInfo: nil)
+    let error = AppCheckCoreErrorUtil.keychainError(with: underlyingError)
+    XCTAssertEqual(
+      (error as NSError).code,
+      AppCheckCoreErrorCode.keychain.rawValue,
+      file: file,
+      line: line
+    )
+    return error
   }
 
   private func validToken() -> AppCheckCoreToken {

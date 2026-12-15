@@ -109,14 +109,34 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
     }
   }
 
-  private var ongoingTask: Task<AppCheckCoreToken, Error>?
-  /// The most recently fetched or loaded token cached in memory.
+  /// In-flight unforced request or commit task, tagged with a monotonic ID so a
+  /// detached task never clears a newer `ongoingTask` in `defer`. Guarded by
+  /// `lock`.
+  private var ongoingTask: (id: UInt64, task: Task<AppCheckCoreToken, Error>)?
+  /// Monotonic ID generator shared by request tasks and commit tasks. Guarded
+  /// by `lock`.
+  private var nextTaskID: UInt64 = 0
+  /// The most recently fetched or loaded token cached in memory. Published only
+  /// after persistence (which is non-fatal on failure) and main-queue
+  /// notification finish for provider refreshes, or after a valid storage read.
   /// Guarded by `lock`.
   private var inMemoryToken: AppCheckCoreToken?
-  /// Monotonic generation bumped on forced refresh invalidation and when
-  /// caching a newly fetched token, preventing stale operations from
-  /// overwriting newer cache state. Guarded by `lock`.
+  /// Monotonic generation bumped on forced refresh invalidation and on every
+  /// provider token commit. Guards storage reads (`cacheGeneration ==
+  /// startCacheGeneration`) and `inMemoryToken` publication
+  /// (`cacheGeneration == expectedGeneration`). Guarded by `lock`.
   private var cacheGeneration: UInt64 = 0
+  /// Request ID of the most recent provider refresh that claimed a commit.
+  /// Updated only on commit claim (never on forced-refresh start or storage
+  /// reads) and checked before claiming, persisting, and notifying so a failed
+  /// forced refresh cannot suppress an overlapping valid provider token, while
+  /// a newer claimed commit still supersedes stale stages. Guarded by `lock`.
+  private var lastCommittedRequestID: UInt64 = 0
+  /// Tail of the serialized persistence and notification commit chain, ensuring
+  /// `storage.setToken` and `notifyTokenUpdateOnMainQueue` execute strictly in
+  /// commit order without holding `lock` across `await`. Cleared by the tail
+  /// task's `defer` once complete. Guarded by `lock`.
+  private var lastCommitTask: (id: UInt64, task: Task<AppCheckCoreToken, Error>)?
   private let lock = NSLock()
   private let kTokenExpirationThreshold: TimeInterval = 5 * 60 // 5 minutes
 
@@ -127,46 +147,61 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
     case run(Task<AppCheckCoreToken, Error>)
   }
 
+  private enum StorageMissAction {
+    case cached(AppCheckCoreToken)
+    case wait(Task<AppCheckCoreToken, Error>)
+    case refresh
+  }
+
   public func token(forcingRefresh: Bool) async throws -> AppCheckCoreToken {
     let action: GetTokenAction = lock.execute {
       if forcingRefresh {
-        // Invalidate the in-memory token synchronously so the forced refresh
-        // itself never serves the previous in-memory token (persistent storage
-        // behavior is unchanged, so a concurrent unforced call may still reload
-        // a valid stored token, matching PR #114 and `main`), and advance the
-        // generation so an in-flight operation cannot write a stale token back
-        // into memory.
+        // Invalidate the in-memory token synchronously and detach any in-flight
+        // unforced task so the forced refresh itself never serves the previous
+        // in-memory token and a detached unforced task cannot eclipse a newer
+        // cached token. Persistent storage behavior is unchanged, so a
+        // concurrent unforced call may still reload a valid stored token,
+        // matching `main`. Advance the generation so an in-flight storage read
+        // or commit cannot write a stale token back into `inMemoryToken` (an
+        // in-flight commit still finishes persisting and notifying unless a
+        // newer refresh actually claims a commit).
         self.inMemoryToken = nil
+        self.ongoingTask = nil
         self.cacheGeneration &+= 1
       } else {
         // If not forcing refresh and there is an ongoing task, return it.
         if let ongoing = ongoingTask {
-          return .wait(ongoing)
+          return .wait(ongoing.task)
         }
         if let cachedToken = inMemoryToken, isTokenValid(cachedToken) {
           return .cached(cachedToken)
         }
       }
 
-      let generation = self.cacheGeneration
+      self.nextTaskID &+= 1
+      let requestID = self.nextTaskID
+      let startCacheGeneration = self.cacheGeneration
 
       // Create a new task and store it only if not forcing refresh.
       let task = Task { () -> AppCheckCoreToken in
         defer {
           if !forcingRefresh {
             self.lock.execute {
-              self.ongoingTask = nil
+              if self.ongoingTask?.id == requestID {
+                self.ongoingTask = nil
+              }
             }
           }
         }
         return try await self.createRetrieveOrRefreshToken(
           forcingRefresh: forcingRefresh,
-          generation: generation
+          requestID: requestID,
+          startCacheGeneration: startCacheGeneration
         )
       }
 
       if !forcingRefresh {
-        self.ongoingTask = task
+        self.ongoingTask = (id: requestID, task: task)
       }
 
       return .run(task)
@@ -201,21 +236,47 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
   }
 
   private func createRetrieveOrRefreshToken(forcingRefresh: Bool,
-                                            generation: UInt64) async throws
+                                            requestID: UInt64,
+                                            startCacheGeneration: UInt64) async throws
     -> AppCheckCoreToken {
     do {
-      let token = try await getCachedValidToken(
+      return try await getCachedValidToken(
         forcingRefresh: forcingRefresh,
-        generation: generation
+        startCacheGeneration: startCacheGeneration
       )
-      return token
     } catch {
-      return try await refreshToken(generation: generation)
+      if !forcingRefresh {
+        let action: StorageMissAction = lock.execute {
+          guard cacheGeneration != startCacheGeneration else {
+            return .refresh
+          }
+          // Prefer a strictly newer in-flight task (strict `>` guarantees
+          // acyclicity) before reading `inMemoryToken`, matching
+          // `token(forcingRefresh:)`.
+          if let ongoing = ongoingTask, ongoing.id > requestID {
+            return .wait(ongoing.task)
+          }
+          if let cachedToken = inMemoryToken, isTokenValid(cachedToken) {
+            return .cached(cachedToken)
+          }
+          return .refresh
+        }
+
+        switch action {
+        case let .cached(cachedToken):
+          return cachedToken
+        case let .wait(ongoingTask):
+          return try await ongoingTask.value
+        case .refresh:
+          break
+        }
+      }
+      return try await refreshToken(requestID: requestID)
     }
   }
 
   private func getCachedValidToken(forcingRefresh: Bool,
-                                   generation: UInt64) async throws -> AppCheckCoreToken {
+                                   startCacheGeneration: UInt64) async throws -> AppCheckCoreToken {
     if forcingRefresh {
       throw AppCheckCoreErrorUtil.cachedTokenNotFound()
     }
@@ -229,7 +290,7 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
     }
 
     lock.execute {
-      if cacheGeneration == generation {
+      if cacheGeneration == startCacheGeneration {
         inMemoryToken = token
       }
     }
@@ -237,48 +298,92 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
     return token
   }
 
-  private func refreshToken(generation: UInt64) async throws -> AppCheckCoreToken {
+  private func refreshToken(requestID: UInt64) async throws -> AppCheckCoreToken {
     let token = try await appCheckProvider.getToken()
 
-    let isCurrentGeneration: Bool = lock.execute {
-      guard cacheGeneration == generation else {
-        return false
+    let commitTask: Task<AppCheckCoreToken, Error>? = lock.execute {
+      guard requestID > self.lastCommittedRequestID else {
+        return nil
       }
-      // Advance the generation on provider writes so a concurrent unforced
-      // storage read that captured `generation` during a forced refresh cannot
-      // overwrite this freshly fetched token with an older stored token.
-      cacheGeneration &+= 1
-      inMemoryToken = token
-      return true
+
+      self.lastCommittedRequestID = requestID
+      // Advance the generation on provider commits so a concurrent unforced
+      // storage read that captured the prior generation cannot overwrite this
+      // freshly fetched token; advancing `lastCommittedRequestID` causes any
+      // earlier in-flight commit to skip remaining persistence and notification
+      // stages.
+      self.cacheGeneration &+= 1
+      let commitGeneration = self.cacheGeneration
+      self.nextTaskID &+= 1
+      let commitTaskID = self.nextTaskID
+      let previousCommit = self.lastCommitTask?.task
+      self.inMemoryToken = nil
+
+      let task = Task<AppCheckCoreToken, Error> {
+        defer {
+          self.lock.execute {
+            if self.ongoingTask?.id == commitTaskID {
+              self.ongoingTask = nil
+            }
+            if self.lastCommitTask?.id == commitTaskID {
+              self.lastCommitTask = nil
+            }
+          }
+        }
+
+        if let previousCommit = previousCommit {
+          _ = try? await previousCommit.value
+        }
+
+        guard self.lock.execute({ self.lastCommittedRequestID == requestID }) else {
+          return token
+        }
+
+        do {
+          _ = try await self.storage.setToken(token)
+        } catch {
+          let logMessage = "Failed to cache App Check token: \(error)"
+          AppCheckCoreLogger.log(
+            code: .tokenStorageFailed,
+            logLevel: .warning,
+            message: logMessage
+          )
+        }
+
+        guard self.lock.execute({ self.lastCommittedRequestID == requestID }) else {
+          return token
+        }
+
+        let refreshResult = AppCheckCoreTokenRefreshResult(status: .success,
+                                                           expirationDate: token.expirationDate,
+                                                           receivedAtDate: token.receivedAtDate)
+
+        // Parity with v11: both of these ran inside a bare `FBLPromise.then`,
+        // which dispatches onto `FBLPromise.defaultDispatchQueue` (the main
+        // queue). They are awaited rather than fire-and-forget — and
+        // `inMemoryToken` is published only after they run while `ongoingTask`
+        // points to this commit task — so callers are guaranteed the delegate
+        // has already been notified by the time they receive the token.
+        await self.notifyTokenUpdateOnMainQueue(
+          token,
+          refreshResult: refreshResult,
+          requestID: requestID,
+          expectedGeneration: commitGeneration
+        )
+
+        return token
+      }
+
+      self.lastCommitTask = (id: commitTaskID, task: task)
+      self.ongoingTask = (id: commitTaskID, task: task)
+      return task
     }
 
-    guard isCurrentGeneration else {
+    guard let commitTask = commitTask else {
       return token
     }
 
-    do {
-      _ = try await storage.setToken(token)
-    } catch {
-      let logMessage = "Failed to cache App Check token: \(error)"
-      AppCheckCoreLogger.log(
-        code: .tokenStorageFailed,
-        logLevel: .warning,
-        message: logMessage
-      )
-    }
-
-    let refreshResult = AppCheckCoreTokenRefreshResult(status: .success,
-                                                       expirationDate: token.expirationDate,
-                                                       receivedAtDate: token.receivedAtDate)
-
-    // Parity with v11: both of these ran inside a bare `FBLPromise.then`, which
-    // dispatches onto `FBLPromise.defaultDispatchQueue` (the main queue). They
-    // are awaited rather than fire-and-forget because the v11 promise only
-    // resolved *after* this block completed, so callers were guaranteed the
-    // delegate had already been notified by the time they received the token.
-    await notifyTokenUpdateOnMainQueue(token, refreshResult: refreshResult)
-
-    return token
+    return try await commitTask.value
   }
 
   @objc(tokenForcingRefresh:completion:)
@@ -358,14 +463,17 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
   /// preserved.
   private func notifyTokenUpdateOnMainQueue(
     _ token: AppCheckCoreToken,
-    refreshResult: AppCheckCoreTokenRefreshResult
+    refreshResult: AppCheckCoreTokenRefreshResult,
+    requestID: UInt64,
+    expectedGeneration: UInt64
   ) async {
     // `nonisolated(unsafe)` is an explicit acknowledgement that these cross a
     // queue boundary without compiler-checked isolation. The refresher and
     // delegate are arbitrary caller-supplied objects, so neither can honestly
     // be declared `Sendable` here. This is the same hand-off v11 performed via
     // `dispatch_async` with no synchronization at all, so it is parity rather
-    // than a new hazard.
+    // than a new hazard. `core` is accessed solely under `core.lock`.
+    nonisolated(unsafe) let core = self
     nonisolated(unsafe) let tokenRefresher = self.tokenRefresher
     nonisolated(unsafe) let tokenDelegate = self.tokenDelegate
     nonisolated(unsafe) let result = refreshResult
@@ -373,8 +481,18 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
 
     await withCheckedContinuation { continuation in
       DispatchQueue.main.async {
-        tokenRefresher.updateWithRefreshResult(result)
-        tokenDelegate?.tokenDidUpdate(token, serviceName: serviceName)
+        let shouldNotify = core.lock.execute {
+          core.lastCommittedRequestID == requestID
+        }
+        if shouldNotify {
+          tokenRefresher.updateWithRefreshResult(result)
+          tokenDelegate?.tokenDidUpdate(token, serviceName: serviceName)
+          core.lock.execute {
+            if core.cacheGeneration == expectedGeneration {
+              core.inMemoryToken = token
+            }
+          }
+        }
         continuation.resume()
       }
     }
