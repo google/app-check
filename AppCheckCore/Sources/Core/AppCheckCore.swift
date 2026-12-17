@@ -33,6 +33,7 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
   weak var tokenDelegate: AppCheckCoreTokenDelegate?
   let storage: AppCheckCoreStorageProtocol
   let tokenRefresher: AppCheckCoreTokenRefresherProtocol
+  private let dateProvider: @Sendable () -> Date
 
   @objc(
     initWithServiceName:resourceName:appCheckProvider:settings:tokenDelegate:keychainAccessGroup:
@@ -55,6 +56,7 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
       receivedAtDate: nil
     )
     tokenRefresher = AppCheckCoreTokenRefresher(refreshResult: refreshResult, settings: settings)
+    dateProvider = { Date() }
     super.init()
 
     tokenRefresher.tokenRefreshHandler = { [weak self] completion in
@@ -67,13 +69,15 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
        storage: AppCheckCoreStorageProtocol,
        tokenRefresher: AppCheckCoreTokenRefresherProtocol,
        settings: AppCheckCoreSettingsProtocol,
-       tokenDelegate: AppCheckCoreTokenDelegate?) {
+       tokenDelegate: AppCheckCoreTokenDelegate?,
+       dateProvider: @escaping @Sendable () -> Date = { Date() }) {
     self.serviceName = serviceName
     self.appCheckProvider = appCheckProvider
     self.storage = storage
     self.tokenRefresher = tokenRefresher
     self.settings = settings
     self.tokenDelegate = tokenDelegate
+    self.dateProvider = dateProvider
     super.init()
 
     self.tokenRefresher.tokenRefreshHandler = { [weak self] completion in
@@ -134,8 +138,14 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
   private var lastCommittedRequestID: UInt64 = 0
   /// Tail of the serialized persistence and notification commit chain, ensuring
   /// `storage.setToken` and `notifyTokenUpdateOnMainQueue` execute strictly in
-  /// commit order without holding `lock` across `await`. Cleared by the tail
-  /// task's `defer` once complete. Guarded by `lock`.
+  /// commit order without holding `lock` across `await`.
+  ///
+  /// Invariant relied upon by `token(forcingRefresh:)`: whenever
+  /// `lastCommitTask != nil`, `ongoingTask?.id == lastCommitTask?.id`. Both are
+  /// set together on commit claim, `token(forcingRefresh: true)` preserves
+  /// `ongoingTask` while they match, unforced callers return `.wait` instead of
+  /// replacing `ongoingTask`, and the tail commit's `defer` clears both
+  /// together. Guarded by `lock`.
   private var lastCommitTask: (id: UInt64, task: Task<AppCheckCoreToken, Error>)?
   private let lock = NSLock()
   private let kTokenExpirationThreshold: TimeInterval = 5 * 60 // 5 minutes
@@ -156,20 +166,26 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
   public func token(forcingRefresh: Bool) async throws -> AppCheckCoreToken {
     let action: GetTokenAction = lock.execute {
       if forcingRefresh {
-        // Invalidate the in-memory token synchronously and detach any in-flight
-        // unforced task (unless `ongoingTask` points to an active
-        // `lastCommitTask`) so the forced refresh itself never serves the
-        // previous in-memory token and a detached unforced task cannot eclipse
+        // The forced refresh path itself bypasses `inMemoryToken`; clearing
+        // `inMemoryToken` prevents concurrent or subsequent unforced callers
+        // from continuing to serve the pre-refresh `inMemoryToken`, and
+        // detaching a non-commit `ongoingTask` (leaving `ongoingTask` intact
+        // when it points to an active `lastCommitTask`) keeps it from eclipsing
         // a newer cached token. Preserving an active `lastCommitTask` in
         // `ongoingTask` keeps concurrent unforced reads waiting on the
         // in-flight commit instead of reading stale storage, publishing an
         // unnotified token, or issuing a redundant provider fetch. Persistent
-        // storage behavior is unchanged when no commit is in flight, so a
-        // concurrent unforced call may still reload a valid stored token,
-        // matching `main`. Advance the generation so an in-flight storage read
-        // or commit cannot write a stale token back into `inMemoryToken` (an
-        // in-flight commit still finishes persisting and notifying unless a
-        // newer refresh actually claims a commit).
+        // `storage` (including `GULKeychainStorage`'s internal `NSCache`, which
+        // is populated before the Keychain write even if Keychain persistence
+        // fails) is intentionally not cleared on forced refresh to match
+        // `main`; when no commit is in flight, a concurrent unforced call may
+        // therefore still reload a valid stored token (and if `NSCache` evicts
+        // a newer unpersisted token before a forced refresh fails, an unforced
+        // read can reload an older persisted token from Keychain). Advancing
+        // `cacheGeneration` prevents an in-flight storage read or commit from
+        // writing a stale token back into `inMemoryToken` (while an in-flight
+        // commit still finishes persisting and notifying unless a newer refresh
+        // actually claims a commit).
         self.inMemoryToken = nil
         if self.ongoingTask?.id != self.lastCommitTask?.id {
           self.ongoingTask = nil
@@ -230,15 +246,16 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
   /// Returns `true` if `token` is not expired/expiring soon and was not
   /// received in the future.
   private func isTokenValid(_ token: AppCheckCoreToken) -> Bool {
+    let now = dateProvider()
     let isTokenExpiredOrExpiresSoon = token.expirationDate
-      .timeIntervalSinceNow < kTokenExpirationThreshold
+      .timeIntervalSince(now) < kTokenExpirationThreshold
     if isTokenExpiredOrExpiresSoon {
       return false
     }
 
     // A token cannot have been received in the future. If it was, the device clock was
     // ahead when it was fetched and its stored dates can't be trusted.
-    if token.receivedAtDate.timeIntervalSinceNow > 0 {
+    if token.receivedAtDate.timeIntervalSince(now) > 0 {
       return false
     }
 
@@ -368,12 +385,14 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
         do {
           _ = try await self.storage.setToken(token)
         } catch {
-          let logMessage = "Failed to cache App Check token: \(error)"
-          AppCheckCoreLogger.log(
-            code: .tokenStorageFailed,
-            logLevel: .warning,
-            message: logMessage
-          )
+          #if DEBUG
+            let logMessage = "Failed to cache App Check token: \(error)"
+            AppCheckCoreLogger.log(
+              code: .tokenStorageFailed,
+              logLevel: .warning,
+              message: logMessage
+            )
+          #endif
         }
 
         guard self.lock.execute({ self.lastCommittedRequestID == requestID }) else {

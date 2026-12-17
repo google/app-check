@@ -824,10 +824,21 @@ class AppCheckCoreTests: XCTestCase {
   }
 
   func testGetToken_WhenSkewedInMemoryTokenFailsRefresh_DoesNotResurface() async {
+    let baseDate = Date()
+    let currentDate = LockedBox(baseDate)
+    appCheck = AppCheckCore(serviceName: kAppName,
+                            appCheckProvider: fakeAppCheckProvider,
+                            storage: fakeStorage,
+                            tokenRefresher: fakeTokenRefresher,
+                            settings: fakeSettings,
+                            tokenDelegate: fakeTokenDelegate,
+                            dateProvider: { currentDate.get() })
     let skewedToken = AppCheckCoreToken(token: "skewed",
-                                        expirationDate: Date(timeIntervalSinceNow: 3600),
-                                        receivedAt: Date(timeIntervalSinceNow: 0.2))
-    let freshToken = validToken()
+                                        expirationDate: baseDate.addingTimeInterval(3600),
+                                        receivedAt: baseDate.addingTimeInterval(10))
+    let freshToken = AppCheckCoreToken(token: "fresh",
+                                       expirationDate: baseDate.addingTimeInterval(3600),
+                                       receivedAt: baseDate)
     let providerError = internalError()
     fakeStorage.getTokenHandler = { nil }
     fakeStorage.setTokenHandler = { token in token }
@@ -849,8 +860,8 @@ class AppCheckCoreTests: XCTestCase {
       XCTAssertEqual(error as NSError, providerError)
     }
 
-    try? await Task.sleep(nanoseconds: 250_000_000)
-    XCTAssertLessThanOrEqual(skewedToken.receivedAtDate.timeIntervalSinceNow, 0)
+    currentDate.set(baseDate.addingTimeInterval(20))
+    XCTAssertLessThanOrEqual(skewedToken.receivedAtDate.timeIntervalSince(currentDate.get()), 0)
 
     fakeAppCheckProvider.errorToReturn = nil
     fakeAppCheckProvider.tokenToReturn = freshToken
@@ -864,10 +875,21 @@ class AppCheckCoreTests: XCTestCase {
   }
 
   func testGetToken_WhenSkewedTokenSeenOnStorageMiss_DoesNotResurface() async {
+    let baseDate = Date()
+    let currentDate = LockedBox(baseDate)
+    appCheck = AppCheckCore(serviceName: kAppName,
+                            appCheckProvider: fakeAppCheckProvider,
+                            storage: fakeStorage,
+                            tokenRefresher: fakeTokenRefresher,
+                            settings: fakeSettings,
+                            tokenDelegate: fakeTokenDelegate,
+                            dateProvider: { currentDate.get() })
     let skewedToken = AppCheckCoreToken(token: "skewed",
-                                        expirationDate: Date(timeIntervalSinceNow: 3600),
-                                        receivedAt: Date(timeIntervalSinceNow: 0.2))
-    let freshToken = validToken()
+                                        expirationDate: baseDate.addingTimeInterval(3600),
+                                        receivedAt: baseDate.addingTimeInterval(10))
+    let freshToken = AppCheckCoreToken(token: "fresh",
+                                       expirationDate: baseDate.addingTimeInterval(3600),
+                                       receivedAt: baseDate)
     let providerError = internalError()
     let storageGate = AsyncGate<AppCheckCoreToken?>()
     defer { storageGate.open(nil) }
@@ -904,8 +926,8 @@ class AppCheckCoreTests: XCTestCase {
       XCTAssertEqual(error as NSError, providerError)
     }
 
-    try? await Task.sleep(nanoseconds: 250_000_000)
-    XCTAssertLessThanOrEqual(skewedToken.receivedAtDate.timeIntervalSinceNow, 0)
+    currentDate.set(baseDate.addingTimeInterval(20))
+    XCTAssertLessThanOrEqual(skewedToken.receivedAtDate.timeIntervalSince(currentDate.get()), 0)
 
     fakeAppCheckProvider.errorToReturn = nil
     fakeAppCheckProvider.tokenToReturn = freshToken
@@ -1657,7 +1679,10 @@ class AppCheckCoreTests: XCTestCase {
     } catch {
       XCTFail("Unexpected error: \(error)")
     }
-    XCTAssertEqual(fakeStorage.getTokenCallCount, 0)
+    // `unforcedTask` may start after `firstForcedTask` finishes clearing
+    // `ongoingTask` (with `inMemoryToken == nil` due to the bumped
+    // generation) and reload `freshToken` from storage once.
+    XCTAssertLessThanOrEqual(fakeStorage.getTokenCallCount, 1)
 
     do {
       let followUp = try await appCheck.token(forcingRefresh: false)
