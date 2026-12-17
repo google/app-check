@@ -150,31 +150,41 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
   private enum StorageMissAction {
     case cached(AppCheckCoreToken)
     case wait(Task<AppCheckCoreToken, Error>)
-    case refresh
+    case refresh(UInt64)
   }
 
   public func token(forcingRefresh: Bool) async throws -> AppCheckCoreToken {
     let action: GetTokenAction = lock.execute {
       if forcingRefresh {
         // Invalidate the in-memory token synchronously and detach any in-flight
-        // unforced task so the forced refresh itself never serves the previous
-        // in-memory token and a detached unforced task cannot eclipse a newer
-        // cached token. Persistent storage behavior is unchanged, so a
+        // unforced task (unless `ongoingTask` points to an active
+        // `lastCommitTask`) so the forced refresh itself never serves the
+        // previous in-memory token and a detached unforced task cannot eclipse
+        // a newer cached token. Preserving an active `lastCommitTask` in
+        // `ongoingTask` keeps concurrent unforced reads waiting on the
+        // in-flight commit instead of reading stale storage, publishing an
+        // unnotified token, or issuing a redundant provider fetch. Persistent
+        // storage behavior is unchanged when no commit is in flight, so a
         // concurrent unforced call may still reload a valid stored token,
         // matching `main`. Advance the generation so an in-flight storage read
         // or commit cannot write a stale token back into `inMemoryToken` (an
         // in-flight commit still finishes persisting and notifying unless a
         // newer refresh actually claims a commit).
         self.inMemoryToken = nil
-        self.ongoingTask = nil
+        if self.ongoingTask?.id != self.lastCommitTask?.id {
+          self.ongoingTask = nil
+        }
         self.cacheGeneration &+= 1
       } else {
         // If not forcing refresh and there is an ongoing task, return it.
         if let ongoing = ongoingTask {
           return .wait(ongoing.task)
         }
-        if let cachedToken = inMemoryToken, isTokenValid(cachedToken) {
-          return .cached(cachedToken)
+        if let cachedToken = inMemoryToken {
+          if isTokenValid(cachedToken) {
+            return .cached(cachedToken)
+          }
+          self.inMemoryToken = nil
         }
       }
 
@@ -245,10 +255,11 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
         startCacheGeneration: startCacheGeneration
       )
     } catch {
+      var effectiveRequestID = requestID
       if !forcingRefresh {
         let action: StorageMissAction = lock.execute {
           guard cacheGeneration != startCacheGeneration else {
-            return .refresh
+            return .refresh(requestID)
           }
           // Prefer a strictly newer in-flight task (strict `>` guarantees
           // acyclicity) before reading `inMemoryToken`, matching
@@ -256,10 +267,25 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
           if let ongoing = ongoingTask, ongoing.id > requestID {
             return .wait(ongoing.task)
           }
-          if let cachedToken = inMemoryToken, isTokenValid(cachedToken) {
-            return .cached(cachedToken)
+          if let cachedToken = inMemoryToken {
+            if isTokenValid(cachedToken) {
+              return .cached(cachedToken)
+            }
+            self.inMemoryToken = nil
           }
-          return .refresh
+          // If a newer commit already completed (and was subsequently cleared
+          // or invalidated without an active replacement), mint a fresh ID so
+          // this new fetch can commit; it then also supersedes any forced
+          // refresh still in flight, which returns its token without
+          // committing. Otherwise keep `requestID` so any still-uncommitted
+          // newer forced refresh keeps priority (and in both cases the `defer`
+          // check in `token(forcingRefresh:)` compares the original
+          // `requestID`).
+          if requestID <= self.lastCommittedRequestID {
+            self.nextTaskID &+= 1
+            return .refresh(self.nextTaskID)
+          }
+          return .refresh(requestID)
         }
 
         switch action {
@@ -267,11 +293,11 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
           return cachedToken
         case let .wait(ongoingTask):
           return try await ongoingTask.value
-        case .refresh:
-          break
+        case let .refresh(refreshRequestID):
+          effectiveRequestID = refreshRequestID
         }
       }
-      return try await refreshToken(requestID: requestID)
+      return try await refreshToken(requestID: effectiveRequestID)
     }
   }
 
@@ -362,8 +388,13 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
         // which dispatches onto `FBLPromise.defaultDispatchQueue` (the main
         // queue). They are awaited rather than fire-and-forget — and
         // `inMemoryToken` is published only after they run while `ongoingTask`
-        // points to this commit task — so callers are guaranteed the delegate
-        // has already been notified by the time they receive the token.
+        // points to this commit task — so the winning commit (and callers
+        // waiting on it) are guaranteed the delegate has already been notified
+        // before receiving the token. A superseded refresh (or an unforced
+        // caller already coalesced onto a superseded task) intentionally skips
+        // any remaining persistence and notification stages (a superseding
+        // commit rewrites after any `setToken` already in flight) and returns
+        // its fetched token without waiting on the superseding commit.
         await self.notifyTokenUpdateOnMainQueue(
           token,
           refreshResult: refreshResult,
