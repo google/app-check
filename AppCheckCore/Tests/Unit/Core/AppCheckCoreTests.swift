@@ -1299,7 +1299,29 @@ class AppCheckCoreTests: XCTestCase {
     defer { setTokenGate.open(token1) }
     let gateFirstSetToken = OnceFlag()
     let firstProviderCall = OnceFlag()
-    let secondProviderCalled = expectation(description: "forced provider called")
+    let commitClaims = LockedBox(0)
+    let firstCommitClaimed = expectation(description: "first commit claimed")
+    let secondCommitClaimed = expectation(description: "second commit claimed")
+    let appCheck = AppCheckCore(serviceName: kAppName,
+                                appCheckProvider: fakeAppCheckProvider,
+                                storage: fakeStorage,
+                                tokenRefresher: fakeTokenRefresher,
+                                settings: fakeSettings,
+                                tokenDelegate: fakeTokenDelegate,
+                                onCommitClaimed: {
+                                  let call = commitClaims.withLock { count -> Int in
+                                    count += 1
+                                    return count
+                                  }
+                                  switch call {
+                                  case 1:
+                                    firstCommitClaimed.fulfill()
+                                  case 2:
+                                    secondCommitClaimed.fulfill()
+                                  default:
+                                    XCTFail("Unexpected commit claim: \(call)")
+                                  }
+                                })
     let writeState = LockedBox<(inFlight: Int, maxConcurrent: Int, tokens: [AppCheckCoreToken?])>(
       (0, 0, [])
     )
@@ -1325,28 +1347,20 @@ class AppCheckCoreTests: XCTestCase {
       if firstProviderCall.tryFire() {
         completion(token1, nil)
       } else {
-        secondProviderCalled.fulfill()
         completion(token2, nil)
       }
     }
 
     let firstTask = Task {
-      try await self.appCheck.token(forcingRefresh: false)
+      try await appCheck.token(forcingRefresh: false)
     }
     await setTokenGate.waitUntilEntered(in: self)
+    await fulfillment(of: [firstCommitClaimed], timeout: 5.0)
 
     let forcedTask = Task {
-      try await self.appCheck.token(forcingRefresh: true)
+      try await appCheck.token(forcingRefresh: true)
     }
-    await fulfillment(of: [secondProviderCalled], timeout: 5.0)
-    // Allow `forcedTask` to resume from `provider.getToken` and queue its
-    // commit behind `firstTask` before `setTokenGate` opens; the delegate count
-    // assertion below remains order-tolerant if `setTokenGate` still opens
-    // first.
-    for _ in 0 ..< 50 {
-      await Task.yield()
-    }
-    try? await Task.sleep(nanoseconds: 20_000_000)
+    await fulfillment(of: [secondCommitClaimed], timeout: 5.0)
     XCTAssertEqual(fakeStorage.setTokenCallCount, 1)
 
     setTokenGate.open(token1)
@@ -1364,14 +1378,9 @@ class AppCheckCoreTests: XCTestCase {
     XCTAssertEqual(fakeStorage.lastSetToken, token2)
     XCTAssertEqual(finalWriteState.maxConcurrent, 1)
     XCTAssertEqual(finalWriteState.tokens, [token1, token2])
-    // When `forcedTask` claims its commit before `setTokenGate` opens,
-    // `firstTask` skips notification (count == 1). If `setTokenGate` opens
-    // before `forcedTask` resumes from `provider.getToken`, `token1` is
-    // legitimately announced first (count == 2), followed by `token2`.
-    let delegateCount = fakeTokenDelegate.tokenDidUpdateCallCount
-    XCTAssertTrue((1 ... 2).contains(delegateCount))
+    XCTAssertEqual(fakeTokenDelegate.tokenDidUpdateCallCount, 1)
     XCTAssertEqual(fakeTokenDelegate.lastToken, token2)
-    XCTAssertEqual(fakeTokenRefresher.updateWithRefreshResultCallCount, delegateCount)
+    XCTAssertEqual(fakeTokenRefresher.updateWithRefreshResultCallCount, 1)
 
     do {
       let cachedResult = try await appCheck.token(forcingRefresh: false)
@@ -1381,6 +1390,124 @@ class AppCheckCoreTests: XCTestCase {
     }
     XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
     XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 2)
+  }
+
+  func testGetToken_WhenQueuedCommitSuperseded_SkipsPersistenceAndNotify() async {
+    let token1 = validToken()
+    let token2 = validToken()
+    let token3 = validToken()
+    let setTokenGate = AsyncGate<AppCheckCoreToken?>()
+    defer { setTokenGate.open(token1) }
+    let gateFirstSetToken = OnceFlag()
+    let providerCalls = LockedBox(0)
+    let commitClaims = LockedBox(0)
+    let firstCommitClaimed = expectation(description: "first commit claimed")
+    let secondCommitClaimed = expectation(description: "second commit claimed")
+    let thirdCommitClaimed = expectation(description: "third commit claimed")
+    let appCheck = AppCheckCore(serviceName: kAppName,
+                                appCheckProvider: fakeAppCheckProvider,
+                                storage: fakeStorage,
+                                tokenRefresher: fakeTokenRefresher,
+                                settings: fakeSettings,
+                                tokenDelegate: fakeTokenDelegate,
+                                onCommitClaimed: {
+                                  let call = commitClaims.withLock { count -> Int in
+                                    count += 1
+                                    return count
+                                  }
+                                  switch call {
+                                  case 1:
+                                    firstCommitClaimed.fulfill()
+                                  case 2:
+                                    secondCommitClaimed.fulfill()
+                                  case 3:
+                                    thirdCommitClaimed.fulfill()
+                                  default:
+                                    XCTFail("Unexpected commit claim: \(call)")
+                                  }
+                                })
+    let writeState = LockedBox<(inFlight: Int, maxConcurrent: Int, tokens: [AppCheckCoreToken?])>(
+      (0, 0, [])
+    )
+
+    fakeStorage.getTokenHandler = { nil }
+    fakeStorage.setTokenHandler = { token in
+      writeState.withLock { state in
+        state.inFlight += 1
+        state.maxConcurrent = max(state.maxConcurrent, state.inFlight)
+        state.tokens.append(token)
+      }
+      defer {
+        writeState.withLock { state in
+          state.inFlight -= 1
+        }
+      }
+      if gateFirstSetToken.tryFire() {
+        return await setTokenGate.wait()
+      }
+      return token
+    }
+    fakeAppCheckProvider.getTokenHandler = { completion in
+      let call = providerCalls.withLock { count -> Int in
+        count += 1
+        return count
+      }
+      switch call {
+      case 1:
+        completion(token1, nil)
+      case 2:
+        completion(token2, nil)
+      default:
+        completion(token3, nil)
+      }
+    }
+
+    let firstTask = Task {
+      try await appCheck.token(forcingRefresh: false)
+    }
+    await setTokenGate.waitUntilEntered(in: self)
+    await fulfillment(of: [firstCommitClaimed], timeout: 5.0)
+
+    let secondTask = Task {
+      try await appCheck.token(forcingRefresh: true)
+    }
+    await fulfillment(of: [secondCommitClaimed], timeout: 5.0)
+
+    let thirdTask = Task {
+      try await appCheck.token(forcingRefresh: true)
+    }
+    await fulfillment(of: [thirdCommitClaimed], timeout: 5.0)
+    XCTAssertEqual(fakeStorage.setTokenCallCount, 1)
+
+    setTokenGate.open(token1)
+    do {
+      let firstResult = try await firstTask.value
+      let secondResult = try await secondTask.value
+      let thirdResult = try await thirdTask.value
+      XCTAssertEqual(firstResult, token1)
+      XCTAssertEqual(secondResult, token2)
+      XCTAssertEqual(thirdResult, token3)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    let finalWriteState = writeState.get()
+    XCTAssertEqual(finalWriteState.tokens, [token1, token3])
+    XCTAssertEqual(fakeStorage.setTokenCallCount, 2)
+    XCTAssertEqual(finalWriteState.maxConcurrent, 1)
+    XCTAssertEqual(fakeStorage.lastSetToken, token3)
+    XCTAssertEqual(fakeTokenDelegate.tokenDidUpdateCallCount, 1)
+    XCTAssertEqual(fakeTokenDelegate.lastToken, token3)
+    XCTAssertEqual(fakeTokenRefresher.updateWithRefreshResultCallCount, 1)
+
+    do {
+      let cachedResult = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(cachedResult, token3)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 3)
   }
 
   func testGetToken_DuringForcedCommit_UnforcedWaitsForNotification() async {
@@ -1693,6 +1820,7 @@ class AppCheckCoreTests: XCTestCase {
     XCTAssertEqual(storedToken.get(), freshToken)
     XCTAssertEqual(fakeTokenDelegate.lastToken, freshToken)
     XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 2)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
   }
 
   func testGetToken_WhenForcedFailsWhileCommitQueued_PersistsQueued() async {
@@ -1703,7 +1831,29 @@ class AppCheckCoreTests: XCTestCase {
     defer { setTokenGate.open(token1) }
     let gateFirstSetToken = OnceFlag()
     let providerCalls = LockedBox(0)
-    let secondProviderCalled = expectation(description: "second provider called")
+    let commitClaims = LockedBox(0)
+    let firstCommitClaimed = expectation(description: "first commit claimed")
+    let secondCommitClaimed = expectation(description: "second commit claimed")
+    let appCheck = AppCheckCore(serviceName: kAppName,
+                                appCheckProvider: fakeAppCheckProvider,
+                                storage: fakeStorage,
+                                tokenRefresher: fakeTokenRefresher,
+                                settings: fakeSettings,
+                                tokenDelegate: fakeTokenDelegate,
+                                onCommitClaimed: {
+                                  let call = commitClaims.withLock { count -> Int in
+                                    count += 1
+                                    return count
+                                  }
+                                  switch call {
+                                  case 1:
+                                    firstCommitClaimed.fulfill()
+                                  case 2:
+                                    secondCommitClaimed.fulfill()
+                                  default:
+                                    XCTFail("Unexpected commit claim: \(call)")
+                                  }
+                                })
     let storedToken = LockedBox<AppCheckCoreToken?>(nil)
 
     fakeStorage.getTokenHandler = { storedToken.get() }
@@ -1723,7 +1873,6 @@ class AppCheckCoreTests: XCTestCase {
       case 1:
         completion(token1, nil)
       case 2:
-        secondProviderCalled.fulfill()
         completion(token2, nil)
       default:
         completion(nil, providerError)
@@ -1731,21 +1880,15 @@ class AppCheckCoreTests: XCTestCase {
     }
 
     let firstTask = Task {
-      try await self.appCheck.token(forcingRefresh: false)
+      try await appCheck.token(forcingRefresh: false)
     }
     await setTokenGate.waitUntilEntered(in: self)
+    await fulfillment(of: [firstCommitClaimed], timeout: 5.0)
 
     let secondTask = Task {
-      try await self.appCheck.token(forcingRefresh: true)
+      try await appCheck.token(forcingRefresh: true)
     }
-    await fulfillment(of: [secondProviderCalled], timeout: 5.0)
-    // Allow `secondTask` to resume from `provider.getToken` and queue its
-    // commit behind `firstTask` before the third forced refresh starts; both
-    // orderings still satisfy the assertions below.
-    for _ in 0 ..< 50 {
-      await Task.yield()
-    }
-    try? await Task.sleep(nanoseconds: 50_000_000)
+    await fulfillment(of: [secondCommitClaimed], timeout: 5.0)
 
     do {
       _ = try await appCheck.token(forcingRefresh: true)
@@ -1877,6 +2020,154 @@ class AppCheckCoreTests: XCTestCase {
     XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
     XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
     XCTAssertEqual(fakeStorage.setTokenCallCount, 1)
+  }
+
+  func testGetToken_WhenDetachedUnforcedFinishesDuringCommit_KeepsCommit() async {
+    let staleToken = validToken()
+    let freshToken = validToken()
+    let storedToken = LockedBox<AppCheckCoreToken?>(staleToken)
+    let storageGate = AsyncGate<AppCheckCoreToken?>()
+    defer { storageGate.open(staleToken) }
+    let setTokenGate = AsyncGate<AppCheckCoreToken?>()
+    defer { setTokenGate.open(freshToken) }
+    let gateGetOnce = OnceFlag()
+    let u2Started = expectation(description: "second unforced task started")
+    let u2Finished = LockedBox(false)
+
+    fakeStorage.getTokenHandler = {
+      if gateGetOnce.tryFire() {
+        return await storageGate.wait()
+      }
+      return storedToken.get()
+    }
+    fakeStorage.setTokenHandler = { token in
+      let result = await setTokenGate.wait()
+      storedToken.set(token)
+      return result
+    }
+    fakeAppCheckProvider.tokenToReturn = freshToken
+
+    let u1Task = Task {
+      try await self.appCheck.token(forcingRefresh: false)
+    }
+    await storageGate.waitUntilEntered(in: self)
+
+    let forcedTask = Task {
+      try await self.appCheck.token(forcingRefresh: true)
+    }
+    await setTokenGate.waitUntilEntered(in: self)
+
+    storageGate.open(staleToken)
+    do {
+      let u1Result = try await u1Task.value
+      XCTAssertEqual(u1Result, staleToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    let u2Task = Task.detached { () throws -> (AppCheckCoreToken, AppCheckCoreToken?, Int) in
+      u2Started.fulfill()
+      let result = try await self.appCheck.token(forcingRefresh: false)
+      u2Finished.set(true)
+      return (
+        result,
+        self.fakeTokenDelegate.lastToken,
+        self.fakeTokenDelegate.tokenDidUpdateCallCount
+      )
+    }
+    await fulfillment(of: [u2Started], timeout: 5.0)
+    for _ in 0 ..< 10 {
+      await Task.yield()
+    }
+    try? await Task.sleep(nanoseconds: 20_000_000)
+    XCTAssertFalse(u2Finished.get())
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+
+    setTokenGate.open(freshToken)
+    do {
+      let forcedResult = try await forcedTask.value
+      let (u2Result, delegateToken, delegateCountAtReturn) = try await u2Task.value
+      XCTAssertEqual(forcedResult, freshToken)
+      XCTAssertEqual(u2Result, freshToken)
+      XCTAssertEqual(delegateToken, freshToken)
+      XCTAssertEqual(delegateCountAtReturn, 1)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+    XCTAssertEqual(fakeTokenDelegate.tokenDidUpdateCallCount, 1)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+  }
+
+  func testGetToken_WhenForcedFailsDuringStorageRead_DetachesOngoing() async {
+    let staleToken = validToken()
+    let freshToken = validToken()
+    let providerError = NSError(domain: "AppCheckCoreTests", code: -9, userInfo: nil)
+    let storageGate = AsyncGate<AppCheckCoreToken?>()
+    defer { storageGate.open(staleToken) }
+    let gateGetOnce = OnceFlag()
+    let firstProviderCall = OnceFlag()
+
+    fakeStorage.getTokenHandler = {
+      if gateGetOnce.tryFire() {
+        return await storageGate.wait()
+      }
+      return nil
+    }
+    fakeStorage.setTokenHandler = { token in token }
+    fakeAppCheckProvider.getTokenHandler = { completion in
+      if firstProviderCall.tryFire() {
+        completion(nil, providerError)
+      } else {
+        completion(freshToken, nil)
+      }
+    }
+
+    let u1Task = Task {
+      try await self.appCheck.token(forcingRefresh: false)
+    }
+    await storageGate.waitUntilEntered(in: self)
+
+    do {
+      _ = try await appCheck.token(forcingRefresh: true)
+      XCTFail("Expected error")
+    } catch {
+      XCTAssertEqual(error as NSError, providerError)
+    }
+
+    let u2Finished = expectation(description: "second unforced task finished")
+    let u2Token = LockedBox<AppCheckCoreToken?>(nil)
+    let u2Task = Task {
+      defer { u2Finished.fulfill() }
+      do {
+        let result = try await self.appCheck.token(forcingRefresh: false)
+        u2Token.set(result)
+      } catch {
+        XCTFail("Unexpected error: \(error)")
+      }
+    }
+    await fulfillment(of: [u2Finished], timeout: 5.0)
+    XCTAssertEqual(u2Token.get(), freshToken)
+
+    storageGate.open(staleToken)
+    await u2Task.value
+    do {
+      let u1Result = try await u1Task.value
+      XCTAssertEqual(u1Result, staleToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+
+    do {
+      let followUp = try await appCheck.token(forcingRefresh: false)
+      XCTAssertEqual(followUp, freshToken)
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 2)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 2)
+    XCTAssertEqual(fakeTokenDelegate.lastToken, freshToken)
   }
 
   func testGetToken_WhenUnforcedRefreshesAfterCommittedAndFailedForced() async {

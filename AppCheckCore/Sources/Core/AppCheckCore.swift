@@ -34,6 +34,7 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
   let storage: AppCheckCoreStorageProtocol
   let tokenRefresher: AppCheckCoreTokenRefresherProtocol
   private let dateProvider: @Sendable () -> Date
+  private let onCommitClaimed: (@Sendable () -> Void)?
 
   @objc(
     initWithServiceName:resourceName:appCheckProvider:settings:tokenDelegate:keychainAccessGroup:
@@ -57,6 +58,7 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
     )
     tokenRefresher = AppCheckCoreTokenRefresher(refreshResult: refreshResult, settings: settings)
     dateProvider = { Date() }
+    onCommitClaimed = nil
     super.init()
 
     tokenRefresher.tokenRefreshHandler = { [weak self] completion in
@@ -64,13 +66,19 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
     }
   }
 
+  /// Creates an instance with injected dependencies for unit testing.
+  ///
+  /// - Note: `dateProvider` may be invoked while holding the non-recursive `lock` and must not
+  ///   re-enter `AppCheckCore`. `onCommitClaimed` is invoked outside `lock` immediately after a
+  ///   provider refresh claims a commit.
   init(serviceName: String,
        appCheckProvider: AppCheckCoreProvider,
        storage: AppCheckCoreStorageProtocol,
        tokenRefresher: AppCheckCoreTokenRefresherProtocol,
        settings: AppCheckCoreSettingsProtocol,
        tokenDelegate: AppCheckCoreTokenDelegate?,
-       dateProvider: @escaping @Sendable () -> Date = { Date() }) {
+       dateProvider: @escaping @Sendable () -> Date = { Date() },
+       onCommitClaimed: (@Sendable () -> Void)? = nil) {
     self.serviceName = serviceName
     self.appCheckProvider = appCheckProvider
     self.storage = storage
@@ -78,6 +86,7 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
     self.settings = settings
     self.tokenDelegate = tokenDelegate
     self.dateProvider = dateProvider
+    self.onCommitClaimed = onCommitClaimed
     super.init()
 
     self.tokenRefresher.tokenRefreshHandler = { [weak self] completion in
@@ -360,6 +369,9 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
       self.nextTaskID &+= 1
       let commitTaskID = self.nextTaskID
       let previousCommit = self.lastCommitTask?.task
+      // Defensive reset: installing the commit task as `ongoingTask` already
+      // prevents unforced readers from reading `inMemoryToken` before
+      // `notifyTokenUpdateOnMainQueue` overwrites it.
       self.inMemoryToken = nil
 
       let task = Task<AppCheckCoreToken, Error> {
@@ -432,6 +444,8 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
     guard let commitTask = commitTask else {
       return token
     }
+
+    onCommitClaimed?()
 
     return try await commitTask.value
   }
@@ -531,6 +545,9 @@ public class AppCheckCore: NSObject, AppCheckCoreProtocol {
 
     await withCheckedContinuation { continuation in
       DispatchQueue.main.async {
+        // Re-check `lastCommittedRequestID == requestID` here to cover the
+        // narrow window where a superseding commit claims while this main-queue
+        // block is queued.
         let shouldNotify = core.lock.execute {
           core.lastCommittedRequestID == requestID
         }
