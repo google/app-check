@@ -170,6 +170,59 @@ final class AppCheckCoreMainThreadDeliveryTests: XCTestCase {
     )
   }
 
+  func testTokenForcingRefreshCompletion_DeliversOnMainThread_WhenInMemoryCacheHit() {
+    configureSuccess()
+
+    let primeExpectation = expectation(description: "prime cache")
+    appCheck.token(forcingRefresh: false) { result in
+      XCTAssertNil(result.error)
+      primeExpectation.fulfill()
+    }
+    wait(for: [primeExpectation], timeout: 5.0)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+
+    let backgroundExpectation = expectation(description: "background cache hit delivered on main")
+    var wasMainThread = false
+    DispatchQueue.global(qos: .userInitiated).async {
+      self.appCheck.token(forcingRefresh: false) { result in
+        XCTAssertNil(result.error)
+        wasMainThread = Thread.isMainThread
+        backgroundExpectation.fulfill()
+      }
+    }
+    wait(for: [backgroundExpectation], timeout: 5.0)
+    XCTAssertTrue(
+      wasMainThread,
+      "In-memory cache hits must still deliver completion handlers on the main thread."
+    )
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+
+    XCTAssertTrue(Thread.isMainThread)
+    let mainThreadExpectation = expectation(description: "main-thread cache hit delivered async")
+    var completedSynchronously = false
+    var mainCallWasMainThread = false
+    var hasReturnedFromCall = false
+    appCheck.token(forcingRefresh: false) { result in
+      XCTAssertNil(result.error)
+      if !hasReturnedFromCall {
+        completedSynchronously = true
+      }
+      mainCallWasMainThread = Thread.isMainThread
+      mainThreadExpectation.fulfill()
+    }
+    hasReturnedFromCall = true
+    wait(for: [mainThreadExpectation], timeout: 5.0)
+    XCTAssertFalse(
+      completedSynchronously,
+      "In-memory cache hits must still deliver asynchronously when called on the main thread."
+    )
+    XCTAssertTrue(mainCallWasMainThread)
+    XCTAssertEqual(fakeAppCheckProvider.getTokenCallCount, 1)
+    XCTAssertEqual(fakeStorage.getTokenCallCount, 1)
+  }
+
   // MARK: - Token delegate
 
   func testTokenDidUpdateDelegate_CalledOnMainThread() {

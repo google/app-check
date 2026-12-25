@@ -22,20 +22,54 @@ import Foundation
 #endif
 
 class AppCheckCoreStorageFake: NSObject, AppCheckCoreStorageProtocol {
-  var getTokenHandler: (() async throws -> AppCheckCoreToken?)?
-  var setTokenHandler: ((AppCheckCoreToken?) async throws -> AppCheckCoreToken?)?
-  var lastSetToken: AppCheckCoreToken?
+  private let lock = NSLock()
+  private var _getTokenHandler: (() async throws -> AppCheckCoreToken?)?
+  private var _setTokenHandler: ((AppCheckCoreToken?) async throws -> AppCheckCoreToken?)?
+  private var _lastSetToken: AppCheckCoreToken?
+  private var _getTokenCallCount = 0
+  private var _setTokenCallCount = 0
+
+  var getTokenHandler: (() async throws -> AppCheckCoreToken?)? {
+    get { lock.execute { _getTokenHandler } }
+    set { lock.execute { _getTokenHandler = newValue } }
+  }
+
+  var setTokenHandler: ((AppCheckCoreToken?) async throws -> AppCheckCoreToken?)? {
+    get { lock.execute { _setTokenHandler } }
+    set { lock.execute { _setTokenHandler = newValue } }
+  }
+
+  var lastSetToken: AppCheckCoreToken? {
+    get { lock.execute { _lastSetToken } }
+    set { lock.execute { _lastSetToken = newValue } }
+  }
+
+  var getTokenCallCount: Int {
+    lock.execute { _getTokenCallCount }
+  }
+
+  var setTokenCallCount: Int {
+    lock.execute { _setTokenCallCount }
+  }
 
   func getToken() async throws -> AppCheckCoreToken? {
-    if let handler = getTokenHandler {
+    let handler: (() async throws -> AppCheckCoreToken?)? = lock.execute {
+      _getTokenCallCount += 1
+      return _getTokenHandler
+    }
+    if let handler = handler {
       return try await handler()
     }
     return nil
   }
 
   func setToken(_ token: AppCheckCoreToken?) async throws -> AppCheckCoreToken? {
-    lastSetToken = token
-    if let handler = setTokenHandler {
+    let handler: ((AppCheckCoreToken?) async throws -> AppCheckCoreToken?)? = lock.execute {
+      _setTokenCallCount += 1
+      _lastSetToken = token
+      return _setTokenHandler
+    }
+    if let handler = handler {
       return try await handler(token)
     }
     return token
@@ -43,32 +77,88 @@ class AppCheckCoreStorageFake: NSObject, AppCheckCoreStorageProtocol {
 }
 
 class AppCheckCoreProviderFake: NSObject, AppCheckCoreProvider {
-  var tokenToReturn: AppCheckCoreToken?
-  var errorToReturn: Error?
-  var limitedUseTokenToReturn: AppCheckCoreToken?
-  var limitedUseErrorToReturn: Error?
-  var getTokenCallCount = 0
-  var getLimitedUseTokenCallCount = 0
+  private let lock = NSLock()
+  private var _tokenToReturn: AppCheckCoreToken?
+  private var _errorToReturn: Error?
+  private var _limitedUseTokenToReturn: AppCheckCoreToken?
+  private var _limitedUseErrorToReturn: Error?
+  private var _getTokenHandler: ((@escaping (AppCheckCoreToken?, Error?) -> Void) -> Void)?
+  private var _getTokenCallCount = 0
+  private var _getLimitedUseTokenCallCount = 0
+
+  var tokenToReturn: AppCheckCoreToken? {
+    get { lock.execute { _tokenToReturn } }
+    set { lock.execute { _tokenToReturn = newValue } }
+  }
+
+  var errorToReturn: Error? {
+    get { lock.execute { _errorToReturn } }
+    set { lock.execute { _errorToReturn = newValue } }
+  }
+
+  var limitedUseTokenToReturn: AppCheckCoreToken? {
+    get { lock.execute { _limitedUseTokenToReturn } }
+    set { lock.execute { _limitedUseTokenToReturn = newValue } }
+  }
+
+  var limitedUseErrorToReturn: Error? {
+    get { lock.execute { _limitedUseErrorToReturn } }
+    set { lock.execute { _limitedUseErrorToReturn = newValue } }
+  }
+
+  var getTokenHandler: ((@escaping (AppCheckCoreToken?, Error?) -> Void) -> Void)? {
+    get { lock.execute { _getTokenHandler } }
+    set { lock.execute { _getTokenHandler = newValue } }
+  }
+
+  var getTokenCallCount: Int {
+    lock.execute { _getTokenCallCount }
+  }
+
+  var getLimitedUseTokenCallCount: Int {
+    lock.execute { _getLimitedUseTokenCallCount }
+  }
 
   func getToken(completion: @escaping (AppCheckCoreToken?, Error?) -> Void) {
-    getTokenCallCount += 1
-    completion(tokenToReturn, errorToReturn)
+    let (handler, token, error): (
+      ((@escaping (AppCheckCoreToken?, Error?) -> Void) -> Void)?,
+      AppCheckCoreToken?,
+      Error?
+    ) = lock.execute {
+      _getTokenCallCount += 1
+      return (_getTokenHandler, _tokenToReturn, _errorToReturn)
+    }
+    if let handler = handler {
+      handler(completion)
+    } else {
+      completion(token, error)
+    }
   }
 
   func getLimitedUseToken(completion: @escaping (AppCheckCoreToken?, Error?) -> Void) {
-    getLimitedUseTokenCallCount += 1
-    completion(limitedUseTokenToReturn, limitedUseErrorToReturn)
+    let (token, error): (AppCheckCoreToken?, Error?) = lock.execute {
+      _getLimitedUseTokenCallCount += 1
+      return (_limitedUseTokenToReturn, _limitedUseErrorToReturn)
+    }
+    completion(token, error)
   }
 }
 
 class AppCheckCoreTokenRefresherFake: NSObject, AppCheckCoreTokenRefresherProtocol {
-  var updateWithRefreshResultCallCount = 0
+  private let lock = NSLock()
+  private var _updateWithRefreshResultCallCount = 0
   var tokenRefreshHandler: AppCheckCoreTokenRefreshBlock?
   var lastToken: AppCheckCoreToken?
   var lastUpdateStateTokenHandler: AppCheckCoreTokenRefreshBlock?
 
+  var updateWithRefreshResultCallCount: Int {
+    lock.execute { _updateWithRefreshResultCallCount }
+  }
+
   func updateWithRefreshResult(_ refreshResult: AppCheckCoreTokenRefreshResult) {
-    updateWithRefreshResultCallCount += 1
+    lock.execute {
+      _updateWithRefreshResultCallCount += 1
+    }
   }
 }
 
@@ -77,12 +167,23 @@ class AppCheckCoreSettingsFake: NSObject, AppCheckCoreSettingsProtocol {
 }
 
 class AppCheckCoreTokenDelegateFake: NSObject, AppCheckCoreTokenDelegate {
-  var tokenDidUpdateCallCount = 0
-  var lastToken: AppCheckCoreToken?
+  private let lock = NSLock()
+  private var _tokenDidUpdateCallCount = 0
+  private var _lastToken: AppCheckCoreToken?
+
+  var tokenDidUpdateCallCount: Int {
+    lock.execute { _tokenDidUpdateCallCount }
+  }
+
+  var lastToken: AppCheckCoreToken? {
+    lock.execute { _lastToken }
+  }
 
   func tokenDidUpdate(_ token: AppCheckCoreToken, serviceName: String) {
-    tokenDidUpdateCallCount += 1
-    lastToken = token
+    lock.execute {
+      _tokenDidUpdateCallCount += 1
+      _lastToken = token
+    }
   }
 }
 

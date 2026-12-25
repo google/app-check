@@ -72,6 +72,10 @@ extension AppCheckCoreErrorCode: _ObjectiveCBridgeableError {
   }
 }
 
+/// Message codes for App Check Core diagnostic logs.
+///
+/// New codes may be added in future versions; handle unknown values with
+/// `@unknown default` in Swift or `default:` in Objective-C.
 @objc(GACAppCheckMessageCode)
 public enum AppCheckCoreMessageCode: Int {
   case unknown = 1001
@@ -79,6 +83,8 @@ public enum AppCheckCoreMessageCode: Int {
   // App Check
   case providerIsMissing = 2002
   case stagingModeEnabled = 2003
+  /// Failed to cache the App Check token in persistent storage.
+  case tokenStorageFailed = 2004
   case unexpectedHTTPCode = 3001
   case invalidRequestHook = 3002
 

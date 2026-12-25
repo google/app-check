@@ -243,6 +243,7 @@
   GACAppCheckMessageCode msgUnknown = GACAppCheckMessageCodeUnknown;
   GACAppCheckMessageCode msgProviderMissing = GACAppCheckMessageCodeProviderIsMissing;
   GACAppCheckMessageCode msgStaging = GACAppCheckMessageCodeStagingModeEnabled;
+  GACAppCheckMessageCode msgTokenStorageFailed = GACAppCheckMessageCodeTokenStorageFailed;
   GACAppCheckMessageCode msgHTTP = GACAppCheckMessageCodeUnexpectedHTTPCode;
   GACAppCheckMessageCode msgInvalidRequestHook = GACAppCheckMessageCodeInvalidRequestHook;
   GACAppCheckMessageCode msgLocalToken = GACAppCheckMessageCodeLocalDebugToken;
@@ -257,6 +258,7 @@
   XCTAssertEqual(msgUnknown, 1001);
   XCTAssertEqual(msgProviderMissing, 2002);
   XCTAssertEqual(msgStaging, 2003);
+  XCTAssertEqual(msgTokenStorageFailed, 2004);
   XCTAssertEqual(msgHTTP, 3001);
   XCTAssertEqual(msgInvalidRequestHook, 3002);
   XCTAssertEqual(msgLocalToken, 4001);

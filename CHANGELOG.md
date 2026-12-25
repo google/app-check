@@ -1,3 +1,13 @@
+# Unreleased
+- [changed] Made Keychain token caching errors non-fatal by logging a warning
+  in debug builds and checking an in-memory cache before Keychain, enabling
+  token retrieval in environments without Keychain access (such as `swift test`
+  and CI). (#141)
+- [added] Added `AppCheckCoreMessageCode.tokenStorageFailed`
+  (`GACAppCheckMessageCodeTokenStorageFailed`, code `2004`) for non-fatal token
+  storage failures. More codes may be added later; Swift `switch` statements
+  over `AppCheckCoreMessageCode` should include `@unknown default`. (#141)
+
 # 12.1.0
 - [added] Added
   `AppCheckCoreDebugProvider(serviceName:resourceName:baseURL:apiKey:requestHooks:debugToken:)`,
