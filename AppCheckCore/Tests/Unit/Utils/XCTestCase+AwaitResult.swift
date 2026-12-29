@@ -42,7 +42,7 @@ extension XCTestCase {
     -> Result<T, Error>? {
     let finished = expectation(description: "operation finished")
     let box = ResultBox<T>()
-    Task {
+    let task = Task {
       do {
         box.result = try .success(await operation())
       } catch {
@@ -50,6 +50,7 @@ extension XCTestCase {
       }
       finished.fulfill()
     }
+    defer { task.cancel() }
     await fulfillment(of: [finished], timeout: timeout)
     return box.result
   }

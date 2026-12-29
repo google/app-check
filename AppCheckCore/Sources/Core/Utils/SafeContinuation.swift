@@ -22,26 +22,34 @@ import Foundation
 /// use `withSafeCheckedThrowingContinuation(timeout:operationName:_:)` to bound the wait.
 public final class SafeContinuation<T: Sendable, E: Error>: @unchecked Sendable {
   private var continuation: CheckedContinuation<T, E>?
+  private var timeoutTimer: DispatchSourceTimer?
   private let lock = NSLock()
 
-  init(_ continuation: CheckedContinuation<T, E>) {
+  init(_ continuation: CheckedContinuation<T, E>, timeoutTimer: DispatchSourceTimer? = nil) {
     self.continuation = continuation
+    self.timeoutTimer = timeoutTimer
   }
 
   public func resume(returning value: T) {
-    lock.lock()
-    let cont = continuation
-    continuation = nil
-    lock.unlock()
+    let (cont, timer) = takeContinuation()
+    timer?.cancel()
     cont?.resume(returning: value)
   }
 
   public func resume(throwing error: E) {
+    let (cont, timer) = takeContinuation()
+    timer?.cancel()
+    cont?.resume(throwing: error)
+  }
+
+  private func takeContinuation() -> (CheckedContinuation<T, E>?, DispatchSourceTimer?) {
     lock.lock()
     let cont = continuation
+    let timer = timeoutTimer
     continuation = nil
+    timeoutTimer = nil
     lock.unlock()
-    cont?.resume(throwing: error)
+    return (cont, timer)
   }
 }
 
@@ -68,13 +76,18 @@ func withSafeCheckedThrowingContinuation<T: Sendable>(timeout: TimeInterval,
                                                       _ body: (SafeContinuation<T, Error>)
                                                         -> Void) async throws -> T {
   return try await withCheckedThrowingContinuation { continuation in
-    let safeContinuation = SafeContinuation(continuation)
-    DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+    let timer = DispatchSource.makeTimerSource(queue: .global())
+    let safeContinuation = SafeContinuation(continuation, timeoutTimer: timer)
+    timer.schedule(deadline: .now() + timeout)
+    timer.setEventHandler {
       safeContinuation.resume(throwing: AppCheckCoreErrorUtil.timeoutError(
         operationName: operationName,
         timeout: timeout
       ))
     }
+    // Resume the timer before calling `body` so a synchronous `resume` inside `body` never
+    // cancels or releases a suspended `DispatchSource`.
+    timer.resume()
     body(safeContinuation)
   }
 }

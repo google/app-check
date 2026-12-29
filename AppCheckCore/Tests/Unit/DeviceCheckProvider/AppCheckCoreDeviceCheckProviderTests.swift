@@ -419,7 +419,7 @@ class AppCheckCoreDeviceCheckProviderTests: XCTestCase {
   func testGetToken_WhenGenerateTokenNeverCompletes_ThenFailsAndNextRequestSucceeds() async throws {
     provider = AppCheckCoreDeviceCheckProvider(apiService: fakeAPIService,
                                                deviceTokenGenerator: fakeTokenGenerator,
-                                               backoffWrapper: fakeBackoffWrapper,
+                                               backoffWrapper: AppCheckCoreBackoffWrapper(),
                                                deviceTokenGeneratorTimeout: 0.2)
     fakeTokenGenerator.neverCompletes = true
 
@@ -436,7 +436,8 @@ class AppCheckCoreDeviceCheckProviderTests: XCTestCase {
     XCTAssertNil(fakeAPIService.passedDeviceToken)
 
     // A completion handler that runs after the timeout is ignored.
-    fakeTokenGenerator.unansweredHandlers.first?(Data("late".utf8), nil)
+    let lateHandler = try XCTUnwrap(fakeTokenGenerator.unansweredHandlers.first)
+    lateHandler(Data("late".utf8), nil)
 
     fakeTokenGenerator.neverCompletes = false
     let deviceToken = Data("device token".utf8)
