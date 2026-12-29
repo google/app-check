@@ -18,7 +18,8 @@ import Foundation
 /// If the underlying completion block is invoked multiple times (e.g. by a misbehaving
 /// third-party provider), subsequent resumes are safely ignored instead of trapping.
 /// Note: Like `CheckedContinuation`, this does not enforce that a resume is ever
-/// called. If the underlying block never invokes the handler, the awaiting task will hang.
+/// called. If the underlying block never invokes the handler, the awaiting task will hang;
+/// use `withSafeCheckedThrowingContinuation(timeout:operationName:_:)` to bound the wait.
 public final class SafeContinuation<T: Sendable, E: Error>: @unchecked Sendable {
   private var continuation: CheckedContinuation<T, E>?
   private let lock = NSLock()
@@ -48,6 +49,32 @@ public func withSafeCheckedThrowingContinuation<T: Sendable>(_ body: (SafeContin
   -> Void) async throws -> T {
   return try await withCheckedThrowingContinuation { continuation in
     let safeContinuation = SafeContinuation(continuation)
+    body(safeContinuation)
+  }
+}
+
+/// Like `withSafeCheckedThrowingContinuation(_:)`, but throws a timeout error if `body` doesn't
+/// resume the continuation within `timeout` seconds.
+///
+/// Use this for system APIs that don't guarantee their completion handler is called, so a
+/// missing callback fails the request instead of suspending the caller forever. If the
+/// completion handler runs after the timeout, its result is ignored.
+///
+/// - Parameters:
+///   - timeout: The number of seconds to wait for `body` to resume the continuation.
+///   - operationName: The name of the wrapped call, used in the timeout error's description.
+func withSafeCheckedThrowingContinuation<T: Sendable>(timeout: TimeInterval,
+                                                      operationName: String,
+                                                      _ body: (SafeContinuation<T, Error>)
+                                                        -> Void) async throws -> T {
+  return try await withCheckedThrowingContinuation { continuation in
+    let safeContinuation = SafeContinuation(continuation)
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+      safeContinuation.resume(throwing: AppCheckCoreErrorUtil.timeoutError(
+        operationName: operationName,
+        timeout: timeout
+      ))
+    }
     body(safeContinuation)
   }
 }

@@ -23,8 +23,13 @@ public protocol AppCheckCoreDeviceCheckTokenGenerator: NSObjectProtocol {
 }
 
 extension AppCheckCoreDeviceCheckTokenGenerator {
-  func generateTokenAsync() async throws -> Data {
-    try await withSafeCheckedThrowingContinuation { continuation in
+  /// Generates a token, failing if the completion handler isn't called within `timeout`
+  /// seconds.
+  func generateTokenAsync(timeout: TimeInterval) async throws -> Data {
+    try await withSafeCheckedThrowingContinuation(
+      timeout: timeout,
+      operationName: "DCDevice.generateToken"
+    ) { continuation in
       self.generateToken { token, error in
         if let error = error {
           continuation.resume(throwing: error)

@@ -23,9 +23,17 @@ class MockAppCheckCoreAppAttestService: NSObject, AppCheckCoreAppAttestService {
 
   var generateKeyResults: [Result<String, Error>] = []
   var generateKeyCallCount = 0
+  /// When `true`, `generateKey` keeps its completion handler without calling it.
+  var generateKeyNeverCompletes = false
+  var unansweredGenerateKeyHandlers: [(String?, Error?) -> Void] = []
   func generateKey(completionHandler: @escaping (String?, Error?) -> Void) {
-    let result = generateKeyResults[generateKeyCallCount]
     generateKeyCallCount += 1
+    if generateKeyNeverCompletes {
+      unansweredGenerateKeyHandlers.append(completionHandler)
+      return
+    }
+    let result = generateKeyResults[generateKeyCallCount - 1 - unansweredGenerateKeyHandlers
+      .count]
     switch result {
     case let .success(keyId): completionHandler(keyId, nil)
     case let .failure(error): completionHandler(nil, error)
@@ -35,11 +43,18 @@ class MockAppCheckCoreAppAttestService: NSObject, AppCheckCoreAppAttestService {
   var attestKeyResults: [Result<Data, Error>] = []
   var attestKeyCallCount = 0
   var attestKeyArgs: [(keyId: String, clientDataHash: Data)] = []
+  /// When `true`, `attestKey` keeps its completion handler without calling it.
+  var attestKeyNeverCompletes = false
+  var unansweredAttestKeyHandlers: [(Data?, Error?) -> Void] = []
   func attestKey(_ keyId: String, clientDataHash: Data,
                  completionHandler: @escaping (Data?, Error?) -> Void) {
-    let result = attestKeyResults[attestKeyCallCount]
     attestKeyCallCount += 1
     attestKeyArgs.append((keyId, clientDataHash))
+    if attestKeyNeverCompletes {
+      unansweredAttestKeyHandlers.append(completionHandler)
+      return
+    }
+    let result = attestKeyResults[attestKeyCallCount - 1 - unansweredAttestKeyHandlers.count]
     switch result {
     case let .success(data): completionHandler(data, nil)
     case let .failure(error): completionHandler(nil, error)
@@ -49,11 +64,20 @@ class MockAppCheckCoreAppAttestService: NSObject, AppCheckCoreAppAttestService {
   var generateAssertionResults: [Result<Data, Error>] = []
   var generateAssertionCallCount = 0
   var generateAssertionArgs: [(keyId: String, clientDataHash: Data)] = []
+  /// When `true`, `generateAssertion` keeps its completion handler without calling it.
+  var generateAssertionNeverCompletes = false
+  var unansweredGenerateAssertionHandlers: [(Data?, Error?) -> Void] = []
   func generateAssertion(_ keyId: String, clientDataHash: Data,
                          completionHandler: @escaping (Data?, Error?) -> Void) {
-    let result = generateAssertionResults[generateAssertionCallCount]
     generateAssertionCallCount += 1
     generateAssertionArgs.append((keyId, clientDataHash))
+    if generateAssertionNeverCompletes {
+      unansweredGenerateAssertionHandlers.append(completionHandler)
+      return
+    }
+    let result = generateAssertionResults[
+      generateAssertionCallCount - 1 - unansweredGenerateAssertionHandlers.count
+    ]
     switch result {
     case let .success(data): completionHandler(data, nil)
     case let .failure(error): completionHandler(nil, error)
@@ -957,5 +981,237 @@ class AppCheckCoreAppAttestProviderTests: XCTestCase {
     // Exactly one underlying attestation sequence should have run.
     XCTAssertEqual(mockAPIService.getRandomChallengeCallCount, 1)
     XCTAssertEqual(mockAppCheckCoreAppAttestService.generateKeyCallCount, 1)
+  }
+
+  // MARK: - Unanswered App Attest calls
+
+  func testGetToken_WhenAttestKeyNeverCompletes_ThenFailsAndNextRequestAttestsAgain() async throws {
+    useShortAppAttestTimeouts()
+    let existingKeyID = "existingKeyID"
+    mockAppCheckCoreAppAttestService.isSupportedResult = true
+    mockStorage.getAppAttestKeyIDResults.append(.success(existingKeyID))
+    mockArtifactStorage.getArtifactResults.append(.success(nil))
+    mockAPIService.getRandomChallengeResults.append(.success(randomChallenge))
+    mockAppCheckCoreAppAttestService.attestKeyNeverCompletes = true
+
+    let result = await awaitResult { try await self.provider.getToken() }
+
+    assertTimeoutError(result, operationName: "DCAppAttestService.attestKey")
+    XCTAssertEqual(mockAPIService.attestKeyCallCount, 0)
+
+    // A completion handler that runs after the timeout is ignored.
+    mockAppCheckCoreAppAttestService.unansweredAttestKeyHandlers.first?(Data("late".utf8), nil)
+
+    // The next request starts a new attestation instead of waiting for the unanswered call.
+    mockAppCheckCoreAppAttestService.attestKeyNeverCompletes = false
+    mockStorage.getAppAttestKeyIDResults.append(.success(existingKeyID))
+    mockArtifactStorage.getArtifactResults.append(.success(nil))
+    mockAPIService.getRandomChallengeResults.append(.success(randomChallenge))
+    let attestationData = Data("attestation data".utf8)
+    mockAppCheckCoreAppAttestService.attestKeyResults.append(.success(attestationData))
+    let facToken = AppCheckCoreToken(token: "FAC token", expirationDate: Date())
+    let artifactData = Data("attestation artifact".utf8)
+    mockAPIService.attestKeyResults.append(.success(
+      AppCheckCoreAppAttestAttestationResponse(artifact: artifactData, token: facToken)
+    ))
+    mockArtifactStorage.setArtifactResults.append(.success(artifactData))
+
+    let secondResult = await awaitResult { try await self.provider.getToken() }
+    let token = try XCTUnwrap(secondResult).get()
+
+    XCTAssertEqual(token.token, facToken.token)
+    XCTAssertEqual(mockAppCheckCoreAppAttestService.attestKeyCallCount, 2)
+    XCTAssertEqual(mockAPIService.attestKeyArgs.first?.attestation, attestationData)
+  }
+
+  func testGetToken_WhenGenerateAssertionNeverCompletes_ThenFailsAndNextRequestAssertsAgain() async throws {
+    useShortAppAttestTimeouts()
+    let existingKeyID = "existingKeyID"
+    let storedArtifact = Data("storedArtifact".utf8)
+    mockAppCheckCoreAppAttestService.isSupportedResult = true
+    mockStorage.getAppAttestKeyIDResults.append(.success(existingKeyID))
+    mockArtifactStorage.getArtifactResults.append(.success(storedArtifact))
+    mockAPIService.getRandomChallengeResults.append(.success(randomChallenge))
+    mockAppCheckCoreAppAttestService.generateAssertionNeverCompletes = true
+
+    let result = await awaitResult { try await self.provider.getToken() }
+
+    assertTimeoutError(result, operationName: "DCAppAttestService.generateAssertion")
+    XCTAssertEqual(mockAPIService.getAppCheckCoreTokenCallCount, 0)
+    // A timeout isn't a rejection, so the attestation isn't reset.
+    XCTAssertEqual(mockStorage.setAppAttestKeyIDCallCount, 0)
+    XCTAssertEqual(mockArtifactStorage.setArtifactCallCount, 0)
+
+    // A completion handler that runs after the timeout is ignored.
+    mockAppCheckCoreAppAttestService.unansweredGenerateAssertionHandlers
+      .first?(Data("late".utf8), nil)
+
+    mockAppCheckCoreAppAttestService.generateAssertionNeverCompletes = false
+    mockStorage.getAppAttestKeyIDResults.append(.success(existingKeyID))
+    mockArtifactStorage.getArtifactResults.append(.success(storedArtifact))
+    mockAPIService.getRandomChallengeResults.append(.success(randomChallenge))
+    let assertion = Data("generatedAssertion".utf8)
+    mockAppCheckCoreAppAttestService.generateAssertionResults.append(.success(assertion))
+    let facToken = AppCheckCoreToken(token: "FAC token", expirationDate: Date())
+    mockAPIService.getAppCheckCoreTokenResults.append(.success(facToken))
+
+    let secondResult = await awaitResult { try await self.provider.getToken() }
+    let token = try XCTUnwrap(secondResult).get()
+
+    XCTAssertEqual(token.token, facToken.token)
+    XCTAssertEqual(mockAppCheckCoreAppAttestService.generateAssertionCallCount, 2)
+    XCTAssertEqual(mockAPIService.getAppCheckCoreTokenArgs.first?.assertion, assertion)
+  }
+
+  func testGetToken_WhenGenerateKeyNeverCompletes_ThenFails() async {
+    useShortAppAttestTimeouts()
+    expectAppAttestAvailabilityToBeCheckedAndNotExistingStoredKeyRequested()
+    mockAPIService.getRandomChallengeResults.append(.success(randomChallenge))
+    mockAppCheckCoreAppAttestService.generateKeyNeverCompletes = true
+
+    let result = await awaitResult { try await self.provider.getToken() }
+
+    assertTimeoutError(result, operationName: "DCAppAttestService.generateKey")
+    XCTAssertEqual(mockStorage.setAppAttestKeyIDCallCount, 0)
+    XCTAssertEqual(mockAppCheckCoreAppAttestService.attestKeyCallCount, 0)
+  }
+
+  /// Requests that wait for an in-flight operation fail with it when an App Attest call never
+  /// completes, instead of waiting forever.
+  func testGetToken_WhenRequestsWaitForUnansweredAttestKey_ThenAllFail() async throws {
+    useShortAppAttestTimeouts()
+    mockAppCheckCoreAppAttestService.isSupportedResult = true
+    mockStorage.getAppAttestKeyIDResults.append(.success("existingKeyID"))
+    mockArtifactStorage.getArtifactResults.append(.success(nil))
+    mockAPIService.getRandomChallengeResults.append(.success(randomChallenge))
+    mockAppCheckCoreAppAttestService.attestKeyNeverCompletes = true
+
+    let provider = try XCTUnwrap(self.provider)
+    let appAttestService = try XCTUnwrap(mockAppCheckCoreAppAttestService)
+    let result = await awaitResult { () async -> [Result<AppCheckCoreToken, Error>] in
+      async let first = Self.tokenResult { try await provider.getToken() }
+      while appAttestService.attestKeyCallCount < 1 {
+        await Task.yield()
+      }
+      async let second = Self.tokenResult { try await provider.getToken() }
+      async let limitedUse = Self.tokenResult { try await provider.getLimitedUseToken() }
+      return await [first, second, limitedUse]
+    }
+
+    let results = try XCTUnwrap(result).get()
+    XCTAssertEqual(results.count, 3)
+    for tokenResult in results {
+      assertTimeoutError(tokenResult, operationName: "DCAppAttestService.attestKey")
+    }
+    XCTAssertEqual(mockAppCheckCoreAppAttestService.attestKeyCallCount, 1)
+  }
+
+  /// The scenario from https://github.com/google/app-check/issues/143, through `AppCheckCore`.
+  func testAppCheckCoreToken_WhenAttestKeyNeverCompletes_ThenRequestsFailAndLaterRequestSucceeds() async throws {
+    useShortAppAttestTimeouts()
+    let appCheck = try AppCheckCore(
+      serviceName: "test",
+      appCheckProvider: XCTUnwrap(provider),
+      storage: AppCheckCoreStorageFake(),
+      tokenRefresher: AppCheckCoreTokenRefresherFake(),
+      settings: AppCheckCoreSettingsFake(),
+      tokenDelegate: nil
+    )
+
+    let generatedKeyID = "generatedKeyID"
+    expectAppAttestAvailabilityToBeCheckedAndNotExistingStoredKeyRequested()
+    mockAppCheckCoreAppAttestService.generateKeyResults.append(.success(generatedKeyID))
+    mockStorage.setAppAttestKeyIDResults.append(.success(generatedKeyID))
+    mockAPIService.getRandomChallengeResults.append(.success(randomChallenge))
+    mockAppCheckCoreAppAttestService.attestKeyNeverCompletes = true
+
+    let appAttestService = try XCTUnwrap(mockAppCheckCoreAppAttestService)
+    let result = await awaitResult { () async -> [Result<AppCheckCoreToken, Error>] in
+      async let first = Self.tokenResult { try await appCheck.token(forcingRefresh: false) }
+      while appAttestService.attestKeyCallCount < 1 {
+        await Task.yield()
+      }
+      async let second = Self.tokenResult { try await appCheck.token(forcingRefresh: false) }
+      async let forced = Self.tokenResult { try await appCheck.token(forcingRefresh: true) }
+      async let limitedUse = Self.tokenResult { try await appCheck.limitedUseToken() }
+      return await [first, second, forced, limitedUse]
+    }
+
+    let results = try XCTUnwrap(result).get()
+    XCTAssertEqual(results.count, 4)
+    for tokenResult in results {
+      assertTimeoutError(tokenResult, operationName: "DCAppAttestService.attestKey")
+    }
+
+    // The next request asks App Attest again and gets a token.
+    mockAppCheckCoreAppAttestService.attestKeyNeverCompletes = false
+    mockStorage.getAppAttestKeyIDResults.append(.success(generatedKeyID))
+    mockArtifactStorage.getArtifactResults.append(.success(nil))
+    mockAPIService.getRandomChallengeResults.append(.success(randomChallenge))
+    mockAppCheckCoreAppAttestService.attestKeyResults.append(.success(Data("attestation".utf8)))
+    let facToken = AppCheckCoreToken(token: "FAC token", expirationDate: .distantFuture)
+    let artifactData = Data("attestation artifact".utf8)
+    mockAPIService.attestKeyResults.append(.success(
+      AppCheckCoreAppAttestAttestationResponse(artifact: artifactData, token: facToken)
+    ))
+    mockArtifactStorage.setArtifactResults.append(.success(artifactData))
+
+    let laterResult = await awaitResult { try await appCheck.token(forcingRefresh: false) }
+    let token = try XCTUnwrap(laterResult).get()
+
+    XCTAssertEqual(token.token, facToken.token)
+    XCTAssertEqual(mockAppCheckCoreAppAttestService.attestKeyCallCount, 2)
+  }
+
+  // MARK: - Unanswered App Attest call helpers
+
+  /// Short enough for tests to run quickly, and long enough that the mock's answered calls
+  /// always finish first. They differ so the tests can check which limit each call uses.
+  static let shortAttestKeyTimeout: TimeInterval = 0.2
+  static let shortOnDeviceCallTimeout: TimeInterval = 0.3
+
+  func useShortAppAttestTimeouts() {
+    provider = AppCheckCoreAppAttestProvider(
+      appAttestService: mockAppCheckCoreAppAttestService,
+      apiService: mockAPIService,
+      keyIDStorage: mockStorage,
+      artifactStorage: mockArtifactStorage,
+      backoffWrapper: fakeBackoffWrapper,
+      attestKeyTimeout: Self.shortAttestKeyTimeout,
+      onDeviceCallTimeout: Self.shortOnDeviceCallTimeout
+    )
+  }
+
+  static func tokenResult(_ operation: () async throws -> AppCheckCoreToken) async
+    -> Result<AppCheckCoreToken, Error> {
+    do {
+      return try await .success(operation())
+    } catch {
+      return .failure(error)
+    }
+  }
+
+  /// Asserts that `result` is the provider's error for an App Attest call that timed out after
+  /// the limit set by `useShortAppAttestTimeouts()`.
+  func assertTimeoutError(_ result: Result<AppCheckCoreToken, Error>?,
+                          operationName: String,
+                          file: StaticString = #filePath,
+                          line: UInt = #line) {
+    guard case let .failure(error)? = result else {
+      return XCTFail(
+        "Expected a timeout error, got \(String(describing: result))",
+        file: file,
+        line: line
+      )
+    }
+    let timeout = operationName == "DCAppAttestService.attestKey" ? "0.2" : "0.3"
+    let underlyingError = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
+    XCTAssertEqual(underlyingError?.domain, AppCheckCoreErrorDomain, file: file, line: line)
+    XCTAssertEqual(
+      underlyingError?.localizedDescription,
+      "\(operationName) did not call its completion handler within \(timeout) seconds.",
+      file: file,
+      line: line
+    )
   }
 }

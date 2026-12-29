@@ -1,3 +1,11 @@
+# Unreleased
+- [fixed] Fixed an issue where App Check token requests could wait forever if
+  App Attest (`DCAppAttestService`) never called back, blocking every later
+  request, including forced refreshes and limited-use tokens, until the app
+  restarted. App Attest and DeviceCheck (`DCDevice`) calls now fail if they
+  don't respond in time (60 seconds for App Attest key attestation, 30 seconds
+  otherwise), and the next request tries again. (#143)
+
 # 12.1.0
 - [added] Added
   `AppCheckCoreDebugProvider(serviceName:resourceName:baseURL:apiKey:requestHooks:debugToken:)`,
