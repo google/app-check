@@ -25,6 +25,21 @@ public class AppCheckCoreAppAttestProvider: NSObject, AppCheckCoreProvider {
   private let keyIDStorage: AppCheckCoreAppAttestKeyIDStorageProtocol
   private let artifactStorage: AppCheckCoreAppAttestArtifactStorageProtocol
   private let backoffWrapper: AppCheckCoreBackoffWrapperProtocol
+  private let attestKeyTimeout: TimeInterval
+  private let onDeviceCallTimeout: TimeInterval
+
+  // The App Attest service (`DCAppAttestService`) doesn't guarantee that it calls its completion
+  // handlers, and every concurrent token request waits for the same operation, so without a
+  // limit one unanswered call would block App Check until the app restarts.
+
+  /// How long to wait for `attestKey` to call its completion handler before failing the token
+  /// request. `attestKey` contacts Apple's servers, so this matches `URLSession`'s default request
+  /// timeout to leave room for slow networks.
+  static let defaultAttestKeyTimeout: TimeInterval = 60
+
+  /// How long to wait for `generateKey` and `generateAssertion`, which run on the device, to call
+  /// their completion handlers before failing the token request.
+  static let defaultOnDeviceCallTimeout: TimeInterval = 30
 
   private var ongoingGetTokenOperationTask: Task<AppCheckCoreToken, Error>?
   private var ongoingGetTokenOperationLimitedUse: Bool = false
@@ -41,12 +56,17 @@ public class AppCheckCoreAppAttestProvider: NSObject, AppCheckCoreProvider {
        apiService: AppCheckCoreAppAttestAPIServiceProtocol,
        keyIDStorage: AppCheckCoreAppAttestKeyIDStorageProtocol,
        artifactStorage: AppCheckCoreAppAttestArtifactStorageProtocol,
-       backoffWrapper: AppCheckCoreBackoffWrapperProtocol) {
+       backoffWrapper: AppCheckCoreBackoffWrapperProtocol,
+       attestKeyTimeout: TimeInterval = AppCheckCoreAppAttestProvider.defaultAttestKeyTimeout,
+       onDeviceCallTimeout: TimeInterval = AppCheckCoreAppAttestProvider
+         .defaultOnDeviceCallTimeout) {
     self.appAttestService = appAttestService
     self.apiService = apiService
     self.keyIDStorage = keyIDStorage
     self.artifactStorage = artifactStorage
     self.backoffWrapper = backoffWrapper
+    self.attestKeyTimeout = attestKeyTimeout
+    self.onDeviceCallTimeout = onDeviceCallTimeout
     super.init()
   }
 
@@ -266,10 +286,10 @@ public class AppCheckCoreAppAttestProvider: NSObject, AppCheckCoreProvider {
     let challengeHash = AppCheckCoreCryptoUtils.sha256Hash(from: challenge)
     do {
       let attestation =
-        try await withSafeCheckedThrowingContinuation { (continuation: SafeContinuation<
-          Data,
-          Error
-        >) in
+        try await withSafeCheckedThrowingContinuation(
+          timeout: attestKeyTimeout,
+          operationName: "DCAppAttestService.attestKey"
+        ) { (continuation: SafeContinuation<Data, Error>) in
           appAttestService.attestKey(keyID, clientDataHash: challengeHash) { data, error in
             if let error = error {
               continuation.resume(throwing: error)
@@ -397,10 +417,10 @@ public class AppCheckCoreAppAttestProvider: NSObject, AppCheckCoreProvider {
 
     do {
       let assertion =
-        try await withSafeCheckedThrowingContinuation { (continuation: SafeContinuation<
-          Data,
-          Error
-        >) in
+        try await withSafeCheckedThrowingContinuation(
+          timeout: onDeviceCallTimeout,
+          operationName: "DCAppAttestService.generateAssertion"
+        ) { (continuation: SafeContinuation<Data, Error>) in
           appAttestService.generateAssertion(keyID, clientDataHash: statementHash) { data, error in
             if let error = error {
               continuation.resume(throwing: error)
@@ -497,10 +517,10 @@ public class AppCheckCoreAppAttestProvider: NSObject, AppCheckCoreProvider {
 
   private func generateAppAttestKey() async throws -> String {
     do {
-      let keyID = try await withSafeCheckedThrowingContinuation { (continuation: SafeContinuation<
-        String,
-        Error
-      >) in
+      let keyID = try await withSafeCheckedThrowingContinuation(
+        timeout: onDeviceCallTimeout,
+        operationName: "DCAppAttestService.generateKey"
+      ) { (continuation: SafeContinuation<String, Error>) in
         appAttestService.generateKey { key, error in
           if let error = error {
             continuation.resume(throwing: error)

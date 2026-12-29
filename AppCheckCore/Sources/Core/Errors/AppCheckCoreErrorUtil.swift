@@ -114,6 +114,18 @@ public class AppCheckCoreErrorUtil: NSObject {
     return appCheckError(withCode: .unknown, failureReason: failureReason, underlyingError: nil)
   }
 
+  /// An error for a system call whose completion handler wasn't called within `timeout` seconds.
+  static func timeoutError(operationName: String, timeout: TimeInterval) -> Error {
+    let description =
+      "\(operationName) did not call its completion handler within \(String(format: "%g", timeout)) seconds."
+    return NSError(domain: AppCheckCoreErrorDomain,
+                   code: AppCheckCoreErrorCode.unknown.rawValue,
+                   userInfo: [
+                     NSLocalizedDescriptionKey: description,
+                     NSLocalizedFailureReasonErrorKey: description,
+                   ])
+  }
+
   @objc
   public static func unsupportedAttestationProvider(_ providerName: String) -> Error {
     let failureReason =

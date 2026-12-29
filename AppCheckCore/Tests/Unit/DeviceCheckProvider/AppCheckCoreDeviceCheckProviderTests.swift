@@ -39,12 +39,17 @@ class AppCheckCoreDeviceCheckTokenGeneratorFake: NSObject, AppCheckCoreDeviceChe
   var generateTokenCalled = false
   var tokenToReturn: Data?
   var errorToReturn: Error?
+  /// When `true`, `generateToken` keeps its completion handler without calling it.
+  var neverCompletes = false
+  var unansweredHandlers: [(Data?, Error?) -> Void] = []
 
   var isSupported: Bool { supported }
 
   func generateToken(completionHandler: @escaping (Data?, Error?) -> Void) {
     generateTokenCalled = true
-    if let error = errorToReturn {
+    if neverCompletes {
+      unansweredHandlers.append(completionHandler)
+    } else if let error = errorToReturn {
       completionHandler(nil, error)
     } else if let token = tokenToReturn {
       completionHandler(token, nil)
@@ -407,5 +412,43 @@ class AppCheckCoreDeviceCheckProviderTests: XCTestCase {
 
     XCTAssertNil(fakeAPIService.passedDeviceToken)
     XCTAssertFalse(fakeTokenGenerator.generateTokenCalled)
+  }
+
+  // MARK: - Unanswered DeviceCheck call
+
+  func testGetToken_WhenGenerateTokenNeverCompletes_ThenFailsAndNextRequestSucceeds() async throws {
+    provider = AppCheckCoreDeviceCheckProvider(apiService: fakeAPIService,
+                                               deviceTokenGenerator: fakeTokenGenerator,
+                                               backoffWrapper: AppCheckCoreBackoffWrapper(),
+                                               deviceTokenGeneratorTimeout: 0.2)
+    fakeTokenGenerator.neverCompletes = true
+
+    let result = await awaitResult { try await self.provider.getToken() }
+
+    guard case let .failure(error)? = result else {
+      return XCTFail("Expected a timeout error, got \(String(describing: result))")
+    }
+    XCTAssertEqual((error as NSError).domain, AppCheckCoreErrorDomain)
+    XCTAssertEqual(
+      error.localizedDescription,
+      "DCDevice.generateToken did not call its completion handler within 0.2 seconds."
+    )
+    XCTAssertNil(fakeAPIService.passedDeviceToken)
+
+    // A completion handler that runs after the timeout is ignored.
+    let lateHandler = try XCTUnwrap(fakeTokenGenerator.unansweredHandlers.first)
+    lateHandler(Data("late".utf8), nil)
+
+    fakeTokenGenerator.neverCompletes = false
+    let deviceToken = Data("device token".utf8)
+    fakeTokenGenerator.tokenToReturn = deviceToken
+    let validToken = AppCheckCoreToken(token: "valid_token", expirationDate: Date.distantFuture)
+    fakeAPIService.appCheckTokenResult = .success(validToken)
+
+    let secondResult = await awaitResult { try await self.provider.getToken() }
+    let token = try XCTUnwrap(secondResult).get()
+
+    XCTAssertEqual(token.token, validToken.token)
+    XCTAssertEqual(fakeAPIService.passedDeviceToken, deviceToken)
   }
 }

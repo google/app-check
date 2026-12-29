@@ -23,6 +23,11 @@ public class AppCheckCoreDeviceCheckProvider: NSObject, AppCheckCoreProvider {
   private let apiService: AppCheckCoreDeviceCheckAPIServiceProtocol
   private let deviceTokenGenerator: AppCheckCoreDeviceCheckTokenGenerator
   private let backoffWrapper: AppCheckCoreBackoffWrapperProtocol
+  private let deviceTokenGeneratorTimeout: TimeInterval
+
+  /// How long to wait for `DCDevice.generateToken` to call its completion handler before failing
+  /// the token request. The completion handler is not guaranteed to be called.
+  static let defaultDeviceTokenGeneratorTimeout: TimeInterval = 30
 
   /// - Parameter requestHooks: Hooks invoked on each outgoing request. From Swift, pass
   ///   `[AppCheckCoreAPIRequestHook]`. From Objective-C, pass an `NSArray` of blocks with the
@@ -50,15 +55,19 @@ public class AppCheckCoreDeviceCheckProvider: NSObject, AppCheckCoreProvider {
     apiService = deviceCheckAPIService
     deviceTokenGenerator = DCDevice.current
     backoffWrapper = AppCheckCoreBackoffWrapper()
+    deviceTokenGeneratorTimeout = AppCheckCoreDeviceCheckProvider.defaultDeviceTokenGeneratorTimeout
     super.init()
   }
 
   init(apiService: AppCheckCoreDeviceCheckAPIServiceProtocol,
        deviceTokenGenerator: AppCheckCoreDeviceCheckTokenGenerator,
-       backoffWrapper: AppCheckCoreBackoffWrapperProtocol) {
+       backoffWrapper: AppCheckCoreBackoffWrapperProtocol,
+       deviceTokenGeneratorTimeout: TimeInterval = AppCheckCoreDeviceCheckProvider
+         .defaultDeviceTokenGeneratorTimeout) {
     self.apiService = apiService
     self.deviceTokenGenerator = deviceTokenGenerator
     self.backoffWrapper = backoffWrapper
+    self.deviceTokenGeneratorTimeout = deviceTokenGeneratorTimeout
     super.init()
   }
 
@@ -110,7 +119,8 @@ public class AppCheckCoreDeviceCheckProvider: NSObject, AppCheckCoreProvider {
     guard deviceTokenGenerator.isSupported else {
       throw AppCheckCoreErrorUtil.unsupportedAttestationProvider("DeviceCheckProvider")
     }
-    let deviceToken = try await deviceTokenGenerator.generateTokenAsync()
+    let deviceToken = try await deviceTokenGenerator
+      .generateTokenAsync(timeout: deviceTokenGeneratorTimeout)
     return try await apiService.appCheckToken(deviceToken: deviceToken, limitedUse: limitedUse)
   }
 }
